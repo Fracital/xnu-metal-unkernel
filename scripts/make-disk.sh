@@ -30,7 +30,14 @@
 #   DecompressionStream, no decompressor of ours.
 set -euo pipefail
 SITE=${XNU_WASM_SITE:-xnu-metal-unkernel}
-ASSET_HOST=${XNU_WASM_ASSET_HOST:-$(case "$SITE" in *.*) printf '%s' "$SITE" ;; *) printf '%s' xnu-metal-unkernel.lucasgelfond.online ;; esac)}
+if [ -n "${XNU_WASM_ASSET_HOST:-}" ]; then
+	ASSET_HOST=$XNU_WASM_ASSET_HOST
+else
+	case "$SITE" in
+	*.*) ASSET_HOST=$SITE ;;
+	*) ASSET_HOST=xnu-metal-unkernel.lucasgelfond.online ;;
+	esac
+fi
 PROFILE=
 PROFILE_SET=0
 SSH_TARGET=${XNU_WASM_SSH:-}
@@ -395,7 +402,7 @@ if [ "$PROFILE" != full ]; then
 	done
 	if [ -n "$SSH_HOST" ]; then
 		[ "${#fw_execs[@]}" -gt 0 ] && remote_copy_batch "${fw_execs[@]}"
-	else
+	elif [ "${#fw_execs[@]}" -gt 0 ]; then
 		for p in "${fw_execs[@]}"; do copy "$p"; done
 	fi
 	# --- crash-loopers block: frameworks' own executables outside the shared
@@ -444,7 +451,7 @@ for l in /System/Library/Frameworks/*.framework /System/Library/PrivateFramework
 done
 if [ -n "$SSH_HOST" ]; then
 	[ "${#ext_fw[@]}" -gt 0 ] && remote_copy_batch "${ext_fw[@]}"
-else
+elif [ "${#ext_fw[@]}" -gt 0 ]; then
 	for p in "${ext_fw[@]}"; do copy "$p"; done
 fi
 # The local directory (users and groups) opendirectoryd serves: dslocal itself
