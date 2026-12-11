@@ -153,7 +153,7 @@ if [ -n "$SSH_TARGET" ]; then
 	*)
 		SSH_HOST=$SSH_TARGET ;;
 	esac
-	SSH_DIR=${SSH_DIR:-~/xnu-wasm-disk}
+	[ -z "$SSH_DIR" ] && SSH_DIR='~/xnu-wasm-disk'
 fi
 
 if [ -z "${XNU_WASM_YES:-}" ] && { : </dev/tty; } 2>/dev/null; then
@@ -172,7 +172,8 @@ MNT=
 SSH_CTL=
 REMOTE_WORK=
 REMOTE_MNT=
-rsh() { ssh -o ControlPath="$SSH_CTL" -o ControlMaster=no "$SSH_HOST" "$@"; }
+rsh() { ssh -n -o ControlPath="$SSH_CTL" -o ControlMaster=no "$SSH_HOST" "$@"; }
+rsh_in() { ssh -o ControlPath="$SSH_CTL" -o ControlMaster=no "$SSH_HOST" "$@"; }
 cleanup() {
 	[ -n "${MNT:-}" ] && hdiutil detach -quiet "$MNT" 2>/dev/null || true
 	if [ -n "${SSH_CTL:-}" ] && [ -S "$SSH_CTL" ]; then
@@ -196,7 +197,7 @@ if [ -n "$SSH_HOST" ]; then
 	echo "make-disk: connecting to $SSH_HOST"
 	ssh -o ControlMaster=yes -o ControlPath="$SSH_CTL" -o ControlPersist=600 -o ServerAliveInterval=30 -fN "$SSH_HOST"
 	# Probe remote OS, expand remote dir, check free space and required tools
-	probe=$(rsh sh -s -- "$SSH_DIR" "$need_gb" <<'REMOTE_PROBE'
+	rsh_in "sh -s -- $(printf '%q' "$SSH_DIR") $(printf '%q' "$need_gb")" > "$WORK/probe.out" <<'REMOTE_PROBE'
 set -eu
 dir=$1; need=$2
 case "$dir" in
@@ -223,7 +224,7 @@ fi
 rw=$(mktemp -d "$dir/work.XXXXXX")
 printf 'OK\t%s\t%s\t%s\t%s\n' "$os" "$dir" "$rw" "$free_gb"
 REMOTE_PROBE
-	)
+	probe=$(cat "$WORK/probe.out")
 	case "$probe" in
 	ERR:*) echo "make-disk: ${probe#ERR:}" >&2; exit 1 ;;
 	OK*)
@@ -238,12 +239,12 @@ REMOTE_PROBE
 	echo "make-disk: remote $SSH_HOST ($REMOTE_OS, ${REMOTE_FREE} GB free in $REMOTE_DIR)"
 	if [ "$REMOTE_OS" = Darwin ]; then
 		REMOTE_IMG="$REMOTE_WORK/root.sparseimage"
-		REMOTE_MNT=$(rsh sh -s -- "$VOL_SIZE" "$REMOTE_WORK" <<'REMOTE_HDI'
+		rsh_in "sh -s -- $(printf '%q' "$VOL_SIZE") $(printf '%q' "$REMOTE_WORK")" > "$WORK/rmnt.out" <<'REMOTE_HDI'
 set -eu
 hdiutil create -quiet -size "$1" -type SPARSE -fs "Case-sensitive Journaled HFS+" -volname xnuroot "$2/root"
 hdiutil attach -nobrowse -noverify -noautoopen "$2/root.sparseimage" | awk -F'\t' '/Apple_HFS/ {print $NF}'
 REMOTE_HDI
-		)
+		REMOTE_MNT=$(cat "$WORK/rmnt.out")
 		[ -n "$REMOTE_MNT" ] || { echo "make-disk: failed to attach sparseimage on $SSH_HOST" >&2; exit 1; }
 		REMOTE_ROOT=$REMOTE_MNT
 	else
@@ -264,9 +265,9 @@ ssh_extract() {  # ssh_extract REMOTE_DEST_DIR: receive tar stream from stdin in
 	local tar_flags="-xf -"
 	[ "$REMOTE_OS" = Darwin ] && tar_flags="-x --no-mac-metadata -f -"
 	if [ "$SSH_COMPRESS" = 1 ]; then
-		gzip -1 | rsh "mkdir -p $(printf '%q' "$dest") && gzip -d | tar $tar_flags -C $(printf '%q' "$dest")"
+		gzip -1 | rsh_in "mkdir -p $(printf '%q' "$dest") && gzip -d | tar $tar_flags -C $(printf '%q' "$dest")"
 	else
-		rsh "mkdir -p $(printf '%q' "$dest") && tar $tar_flags -C $(printf '%q' "$dest")"
+		rsh_in "mkdir -p $(printf '%q' "$dest") && tar $tar_flags -C $(printf '%q' "$dest")"
 	fi
 }
 
@@ -307,7 +308,7 @@ copy() {  # copy SRC [DST]: a file or a tree, symlinks kept, errors on single fi
 }
 
 if [ -n "$SSH_HOST" ]; then
-	rsh sh -s -- "$REMOTE_ROOT" <<'REMOTE_INIT'
+	rsh_in "sh -s -- $(printf '%q' "$REMOTE_ROOT")" <<'REMOTE_INIT'
 set -eu
 R=$1
 mkdir -p "$R/dev" "$R/tmp" "$R/private/var/tmp" "$R/private/var/empty" "$R/private/var/db" \
@@ -502,7 +503,7 @@ make_dslocal
 # lacked FSEvents.framework, so dlopen of .../Frameworks/FSEvents.framework/FSEvents
 # failed and cfprefsd called a NULL FSEventStreamCreate. Merge them back.
 if [ -n "$SSH_HOST" ]; then
-	rsh sh -s -- "$REMOTE_ROOT" <<'REMOTE_MERGE'
+	rsh_in "sh -s -- $(printf '%q' "$REMOTE_ROOT")" <<'REMOTE_MERGE'
 set -eu
 R=$1
 for d in "$R"/System/Library/Frameworks/*.framework/* "$R"/System/Library/PrivateFrameworks/*.framework/* "$R"/System/Library/Frameworks/*.framework/Versions/A/Frameworks/*.framework/*; do
@@ -528,11 +529,7 @@ fi
 # maild/mobiletimerd/homeenergyd agents subscribe to com.apple.alarm). Moved
 # aside, not deleted: <dir>-missing. (LaunchDaemons: the networking block below.)
 if [ -n "$SSH_HOST" ]; then
-	for f in /System/Library/LaunchAgents/*.plist; do
-		[ -f "$f" ] || continue
-		p=$(plutil -extract Program raw "$f" 2>/dev/null || plutil -extract ProgramArguments.0 raw "$f" 2>/dev/null || true)
-		[ -n "$p" ] && printf '%s\t%s\n' "${f##*/}" "$p"
-	done | rsh sh -s -- "$REMOTE_ROOT" <<'REMOTE_LA'
+	rsh_in "cat > $(printf '%q' "$REMOTE_WORK/la.sh")" <<'REMOTE_LA'
 set -eu
 R=$1
 mkdir -p "$R/System/Library/LaunchAgents-missing"
@@ -544,6 +541,11 @@ while IFS=$(printf '\t') read -r base p; do
 done
 echo "make-disk: $(ls "$R/System/Library/LaunchAgents-missing" | wc -l | tr -d ' ') LaunchAgents with missing programs set aside"
 REMOTE_LA
+	for f in /System/Library/LaunchAgents/*.plist; do
+		[ -f "$f" ] || continue
+		p=$(plutil -extract Program raw "$f" 2>/dev/null || plutil -extract ProgramArguments.0 raw "$f" 2>/dev/null || true)
+		[ -n "$p" ] && printf '%s\t%s\n' "${f##*/}" "$p"
+	done | rsh_in "sh $(printf '%q' "$REMOTE_WORK/la.sh") $(printf '%q' "$REMOTE_ROOT")"
 else
 	for dir in LaunchAgents; do
 		mkdir -p "$MNT/System/Library/$dir-missing"
@@ -586,7 +588,7 @@ set_ids() {
 	find -x /bin /sbin /usr /System/Library /System/Applications \( -path /usr/local -o -path '*/PrivateHeaders' \) -prune -o -type f \( -perm -4000 -o -perm -2000 \) -exec stat -f "%u %g %Mp%Lp %N" {} + 2>/dev/null || true
 }
 if [ -n "$SSH_HOST" ]; then
-	{ account_homes | sed 's/^/H /'; set_ids | sed 's/^/S /'; } | rsh sh -s -- "$REMOTE_ROOT" <<'REMOTE_OWNERS'
+	rsh_in "cat > $(printf '%q' "$REMOTE_WORK/owners.sh")" <<'REMOTE_OWNERS'
 set -eu
 R=$1
 OWNERS="$R/System/Library/xnu-wasm/xnu-wasm-owners"
@@ -604,6 +606,7 @@ done
 echo "make-disk: $homes system accounts' home folders"
 echo "make-disk: $setids set-uid and set-gid programs"
 REMOTE_OWNERS
+	{ account_homes | sed 's/^/H /'; set_ids | sed 's/^/S /'; } | rsh_in "sh $(printf '%q' "$REMOTE_WORK/owners.sh") $(printf '%q' "$REMOTE_ROOT")"
 else
 	OWNERS="$MNT/System/Library/xnu-wasm/xnu-wasm-owners"
 	mkdir -p "${OWNERS%/*}"
@@ -634,7 +637,7 @@ echo "make-disk: multi-user setup"
 # com.apple.watchdogd.optin.registration the same way; launched once per boot
 # in the GUI boots' logs, so nothing messaged it there. Left as it is.
 if [ -n "$SSH_HOST" ]; then
-	rsh sh -s -- "$REMOTE_ROOT" <<'REMOTE_STANDINS'
+	rsh_in "sh -s -- $(printf '%q' "$REMOTE_ROOT")" <<'REMOTE_STANDINS'
 set -eu
 R=$1
 for n in applekeystored watchdogd; do
@@ -702,7 +705,7 @@ copy_apps() {
 	copy /System/Cryptexes/App/System/Applications
 	copy /System/iOSSupport
 	if [ -n "$SSH_HOST" ]; then
-		rsh sh -s -- "$REMOTE_ROOT" <<'REMOTE_APPS'
+		rsh_in "sh -s -- $(printf '%q' "$REMOTE_ROOT")" <<'REMOTE_APPS'
 set -eu
 R=$1
 mkdir -p "$R/Applications"
@@ -726,11 +729,7 @@ fi
 # than full) WindowServer too: its ports (com.apple.iohideventsystem, ...)
 # held configd's network plug-ins: no DHCP in multi-user.
 if [ -n "$SSH_HOST" ]; then
-	for f in /System/Library/LaunchDaemons/*.plist; do
-		[ -f "$f" ] || continue
-		p=$(plutil -extract Program raw "$f" 2>/dev/null || plutil -extract ProgramArguments.0 raw "$f" 2>/dev/null || true)
-		[ -n "$p" ] && printf '%s\t%s\n' "${f##*/}" "$p"
-	done | rsh sh -s -- "$REMOTE_ROOT" "$PROFILE" <<'REMOTE_LD'
+	rsh_in "cat > $(printf '%q' "$REMOTE_WORK/ld.sh")" <<'REMOTE_LD'
 set -eu
 R=$1; PROFILE=$2
 mkdir -p "$R/System/Library/LaunchDaemons-missing"
@@ -746,6 +745,11 @@ if [ "$PROFILE" != full ] && [ -e "$R/System/Library/LaunchDaemons/com.apple.Win
 fi
 echo "make-disk: $moved launchd jobs set aside (LaunchDaemons-missing)"
 REMOTE_LD
+	for f in /System/Library/LaunchDaemons/*.plist; do
+		[ -f "$f" ] || continue
+		p=$(plutil -extract Program raw "$f" 2>/dev/null || plutil -extract ProgramArguments.0 raw "$f" 2>/dev/null || true)
+		[ -n "$p" ] && printf '%s\t%s\n' "${f##*/}" "$p"
+	done | rsh_in "sh $(printf '%q' "$REMOTE_WORK/ld.sh") $(printf '%q' "$REMOTE_ROOT") $(printf '%q' "$PROFILE")"
 else
 	mkdir -p "$MNT/System/Library/LaunchDaemons-missing"
 	moved=0
@@ -946,7 +950,7 @@ gpu_bundle_install() {  # gpu_bundle_install MNT DIR: unpack into MNT/Library/GP
 		GPU_ERR="the archive holds files outside XnuCpuMetal.bundle/"; return 1
 	fi
 	if [ -n "$SSH_HOST" ]; then
-		rsh "mkdir -p $(printf '%q' "$REMOTE_ROOT/Library/GPUBundles") && rm -rf $(printf '%q' "$REMOTE_ROOT/Library/GPUBundles/XnuCpuMetal.bundle") && tar -xzf - -C $(printf '%q' "$REMOTE_ROOT/Library/GPUBundles") && test -f $(printf '%q' "$REMOTE_ROOT/Library/GPUBundles/XnuCpuMetal.bundle/Contents/MacOS/XnuCpuMetal")" < "$dir/bundle.tar.gz" || { GPU_ERR="the archive did not unpack on $SSH_HOST"; return 1; }
+		rsh_in "mkdir -p $(printf '%q' "$REMOTE_ROOT/Library/GPUBundles") && rm -rf $(printf '%q' "$REMOTE_ROOT/Library/GPUBundles/XnuCpuMetal.bundle") && tar -xzf - -C $(printf '%q' "$REMOTE_ROOT/Library/GPUBundles") && test -f $(printf '%q' "$REMOTE_ROOT/Library/GPUBundles/XnuCpuMetal.bundle/Contents/MacOS/XnuCpuMetal")" < "$dir/bundle.tar.gz" || { GPU_ERR="the archive did not unpack on $SSH_HOST"; return 1; }
 		mkdir -p "$mnt/System/Library/LaunchDaemons"
 		[ -f /System/Library/LaunchDaemons/com.apple.WindowServer.plist ] && cp /System/Library/LaunchDaemons/com.apple.WindowServer.plist "$mnt/System/Library/LaunchDaemons/com.apple.WindowServer.plist"
 	else
@@ -1112,14 +1116,14 @@ if [ -n "$SSH_HOST" ]; then
 	# Upload the small local overlay (dslocal, edited plists, desktop-user, .xnu-wasm-source).
 	# Append desktop-user's owner entries rather than overwriting the remote owners file.
 	if [ -f "$MNT/System/Library/xnu-wasm/xnu-wasm-owners" ]; then
-		rsh "mkdir -p $(printf '%q' "$REMOTE_ROOT/System/Library/xnu-wasm") && cat >> $(printf '%q' "$REMOTE_ROOT/System/Library/xnu-wasm/xnu-wasm-owners")" < "$MNT/System/Library/xnu-wasm/xnu-wasm-owners"
+		rsh_in "mkdir -p $(printf '%q' "$REMOTE_ROOT/System/Library/xnu-wasm") && cat >> $(printf '%q' "$REMOTE_ROOT/System/Library/xnu-wasm/xnu-wasm-owners")" < "$MNT/System/Library/xnu-wasm/xnu-wasm-owners"
 		rm -f "$MNT/System/Library/xnu-wasm/xnu-wasm-owners"
 	fi
 	echo "make-disk: uploading metadata overlay to $SSH_HOST"
 	( cd "$MNT" && COPYFILE_DISABLE=1 tar -c --no-mac-metadata -f - . ) | ssh_extract "$REMOTE_ROOT"
 
 	echo "make-disk: static trust cache (on $SSH_HOST)"
-	rsh "mkdir -p $(printf '%q' "$REMOTE_ROOT/System/Library/xnu-wasm") && perl -MDigest::SHA=sha1,sha256,sha384 - $(printf '%q' "$REMOTE_ROOT") $(printf '%q' "$REMOTE_ROOT/System/Library/xnu-wasm/StaticTrustCache")" <<'TRUST_CACHE_PL'
+	rsh_in "mkdir -p $(printf '%q' "$REMOTE_ROOT/System/Library/xnu-wasm") && perl -MDigest::SHA=sha1,sha256,sha384 - $(printf '%q' "$REMOTE_ROOT") $(printf '%q' "$REMOTE_ROOT/System/Library/xnu-wasm/StaticTrustCache")" <<'TRUST_CACHE_PL'
 	use strict; my ($root, $out) = @ARGV; my %tc; my $files = 0;
 	my %H = (1 => \&sha1, 2 => \&sha256, 3 => \&sha256, 4 => \&sha384);
 	sub rd { my ($fh, $off, $len) = @_; my $b = ""; seek($fh, $off, 0) or return ""; read($fh, $b, $len); $b }
@@ -1178,7 +1182,7 @@ TRUST_CACHE_PL
 		rsh "hdiutil detach -quiet $(printf '%q' "$REMOTE_MNT") && rm -f $(printf '%q' "$REMOTE_OUT") && hdiutil convert -quiet $(printf '%q' "$REMOTE_IMG") -format UDZO -imagekey zlib-level=1 -o $(printf '%q' "$REMOTE_OUT")"
 		REMOTE_MNT=
 	else
-		rsh "mkdir -p $(printf '%q' "$(dirname "$REMOTE_OUT")") && rm -f $(printf '%q' "$REMOTE_OUT") && python3 - $(printf '%q' "$REMOTE_ROOT") $(printf '%q' "$REMOTE_OUT") --size $(printf '%q' "$VOL_SIZE") --volname xnuroot" <<'MKHFSX_PY'
+		rsh_in "mkdir -p $(printf '%q' "$(dirname "$REMOTE_OUT")") && rm -f $(printf '%q' "$REMOTE_OUT") && python3 - $(printf '%q' "$REMOTE_ROOT") $(printf '%q' "$REMOTE_OUT") --size $(printf '%q' "$VOL_SIZE") --volname xnuroot" <<'MKHFSX_PY'
 import argparse, base64, os, stat, struct, sys, time, unicodedata, zlib
 
 BLOCK_SIZE = 4096
