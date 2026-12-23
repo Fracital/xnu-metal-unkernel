@@ -1,0 +1,257 @@
+diff -ruN a/src/api.rs b/src/api.rs
+--- a/src/api.rs	2026-12-23 12:00:08.579991897 -0500
++++ b/src/api.rs	2026-12-23 12:00:08.596913746 -0500
+@@ -87,6 +87,9 @@
+     pub primitive_type: Option<u64>,
+     pub tessellation: Option<Tessellation>,
+     pub max_vertex_amplification_count: u64,
++    /// Whether the draw's depth-stencil state can write depth or change stencil (a write enabled, or a stencil operation other
++    /// than keep under a write mask). `None` when the caller does not know: assumed to.
++    pub depth_stencil_writes: Option<bool>,
+ }
+ 
+ /// `MTLVertexDescriptor`: buffer layouts and attributes, slot `i` at position `i`.
+diff -ruN a/src/stage/fragment.rs b/src/stage/fragment.rs
+--- a/src/stage/fragment.rs	2026-12-23 12:00:08.585546579 -0500
++++ b/src/stage/fragment.rs	2026-12-23 12:00:08.603161361 -0500
+@@ -372,12 +372,15 @@
+ }
+ 
+ /// Whether the function calls an `air.*` function with an effect outside the fragment's own outputs, or discards.
+-fn effects(m: &Module, fi: usize) -> Option<String> {
++fn effects(m: &Module, fi: usize, allow_discard: bool) -> Option<String> {
+     let f = &m.functions[fi];
+     for inst in &f.insts {
+         if let Op::Call { callee: Value::Global(GlobalId::Function(c)), .. } = &inst.op {
+             let name = &m.functions[*c as usize].common.name;
+-            if name == "air.discard_fragment" || name.starts_with("air.write_") || name.starts_with("air.atomic") {
++            if (name == "air.discard_fragment" && !allow_discard)
++                || name.starts_with("air.write_")
++                || name.starts_with("air.atomic")
++            {
+                 return Some(name.clone());
+             }
+         }
+@@ -385,6 +388,19 @@
+     None
+ }
+ 
++/// Whether the depth and stencil attachments cannot show the order of the tests: the pass has none, or the draw's
++/// depth-stencil state writes neither (`RenderState::depth_stencil_writes` is `Some(false)`). The early tests then
++/// decide nothing a later one would not, and a discard changes only the color.
++fn depth_stencil_unobservable(desc: &PipelineDesc) -> bool {
++    match &desc.kind {
++        PipelineKind::Render(r) => {
++            (r.depth_attachment_pixel_format == 0 && r.stencil_attachment_pixel_format == 0)
++                || r.depth_stencil_writes == Some(false)
++        }
++        _ => false,
++    }
++}
++
+ /// `[[early_fragment_tests]]` (MSL 5.1.2): the depth and stencil tests run before the fragment function, which may
+ /// then output no depth or stencil value (MSL 5.1.2 makes either an error, which is refused as on the device). WebGPU gives
+ /// no control over when they run, but they decide the same results when the function can neither change the coverage
+@@ -392,6 +408,8 @@
+ /// same whether the tests run before or after it. A function that discards, writes buffers or textures, uses atomics,
+ /// outputs a coverage mask, or runs with alpha to coverage needs the emulation of plan 5.7 (the comparison in
+ /// the shader against a fetched copy of depth under the serialization of plan 5.9), which is not implemented.
++/// A discard alone is exact when the depth and stencil attachments cannot show the order (`depth_stencil_unobservable`):
++/// Metal's early tests then differ from WebGPU's late ones only in a write nothing sees, as the draw has none.
+ pub fn early_fragment_tests(m: &Module, fi: usize, e: &EntryPoint, desc: &PipelineDesc, buffer_writes: bool) -> R<()> {
+     let refuse = |what: String| {
+         tracked::refuse(
+@@ -404,7 +422,7 @@
+     if buffer_writes {
+         return Err(refuse("buffer writes".into()));
+     }
+-    if let Some(name) = effects(m, fi) {
++    if let Some(name) = effects(m, fi, depth_stencil_unobservable(desc)) {
+         return Err(refuse(format!("a call of {}", name)));
+     }
+     for o in &e.outputs {
+diff -ruN a/src/wgsl/emit.rs b/src/wgsl/emit.rs
+--- a/src/wgsl/emit.rs	2026-12-23 12:00:08.586799507 -0500
++++ b/src/wgsl/emit.rs	2026-12-23 12:00:08.604207683 -0500
+@@ -489,6 +489,127 @@
+         None
+     }
+ 
++    /// Whether the pointer stored by instruction `si` goes to bytes of a function-local alloca that nothing reads.
++    ///
++    /// A pointer is not a value this lowering keeps in memory (a load of one is refused), and the front end stores one
++    /// into a local object where a C++ struct holds a texture or buffer handle that its constructor sets and the
++    /// code never reads back through the object (the code uses the handle it was given). Dropping that store changes
++    /// no result if no load can reach those 8 bytes. The proof: the store's destination is a chain of GEPs with
++    /// constant indices from an `alloca` of one object, and every use of that alloca's address is a GEP (whose base it is),
++    /// a load or a store through it, and no load overlaps the stored bytes (a GEP indexed at run time covers the whole
++    /// extent of the array it indexes). Anything else (the address passed to a call, stored, selected, cast, merged by a
++    /// phi, an atomic, a copy) leaves the store refused.
++    fn dead_pointer_slot(&self, si: InstId) -> bool {
++        let f = self.f;
++        let Op::Store { ptr, .. } = &f.inst(si).op else { return false };
++        // the root: through GEPs to an alloca
++        let mut root = *ptr;
++        let mut hops = 0;
++        let root_id = loop {
++            let Value::Inst(id) = root else { return false };
++            match &f.inst(id).op {
++                Op::Gep { ptr: base, .. } => root = *base,
++                Op::Alloca { count, .. } if self.const_int(*count) == Some(1) => break id,
++                _ => return false,
++            }
++            hops += 1;
++            if hops > 64 {
++                return false;
++            }
++        };
++        let mut span: HashMap<InstId, (u64, u64)> = HashMap::new();
++        span.insert(root_id, (0, 0));
++        let Op::Alloca { allocated, .. } = &f.inst(root_id).op else { return false };
++        let Some(total) = self.dl.alloc_size(&self.m.types, *allocated) else { return false };
++        let mut slot: Option<(u64, u64)> = None;
++        let mut reads: Vec<(u64, u64)> = Vec::new();
++        for (n, inst) in f.insts.iter().enumerate() {
++            let id = InstId(n as u32);
++            if id == root_id {
++                continue;
++            }
++            let mine = |v: &Value| matches!(v, Value::Inst(x) if span.contains_key(x));
++            match &inst.op {
++                Op::Gep { source, ptr, indices, .. } if mine(ptr) => {
++                    if indices.iter().any(|v| mine(v)) {
++                        return false;
++                    }
++                    let Value::Inst(b) = ptr else { return false };
++                    let (blo, bhi) = span[b];
++                    let Some((lo, hi)) = self.gep_span(*source, indices) else { return false };
++                    let (Some(lo), Some(hi)) = (blo.checked_add(lo), bhi.checked_add(hi)) else { return false };
++                    if hi > total {
++                        return false;
++                    }
++                    span.insert(id, (lo, hi));
++                }
++                Op::Load { ptr, .. } if mine(ptr) => {
++                    let Value::Inst(b) = ptr else { return false };
++                    let (lo, hi) = span[b];
++                    let Some(size) = self.dl.store_size(&self.m.types, inst.ty) else { return false };
++                    // a load reads [lo, hi + size); the stored pointer's bytes are settled below
++                    reads.push((lo, hi + size));
++                }
++                Op::Store { value, ptr, .. } if mine(ptr) && !mine(value) => {
++                    if id == si {
++                        let Value::Inst(b) = ptr else { return false };
++                        let (lo, hi) = span[b];
++                        if lo != hi {
++                            return false;
++                        }
++                        slot = Some((lo, lo + 8));
++                    }
++                }
++                other => {
++                    if other.operands().iter().any(|v| mine(v)) {
++                        return false;
++                    }
++                }
++            }
++        }
++        let Some((a, b)) = slot else { return false };
++        !reads.iter().any(|&(lo, hi)| lo < b && hi > a)
++    }
++
++    /// The byte offsets, least and greatest, that GEP `indices` over `source` add to a pointer (a run-time index into an
++    /// array or vector is the whole array, but not one at the first index, whose extent is not known).
++    fn gep_span(&self, source: TypeId, indices: &[Value]) -> Option<(u64, u64)> {
++        let small = |v: Value| self.const_int(v).filter(|k| *k < 1 << 31);
++        let (first, rest) = indices.split_first()?;
++        let mut lo = small(*first)?.checked_mul(self.dl.alloc_size(&self.m.types, source)?)?;
++        let mut hi = lo;
++        let mut t = source;
++        for idx in rest {
++            match self.m.types.get(t).clone() {
++                Type::LiteralStruct { .. } | Type::Struct { .. } => {
++                    let layout = self.dl.struct_layout(&self.m.types, t)?;
++                    let k = small(*idx)? as usize;
++                    let off = *layout.offsets.get(k)?;
++                    lo += off;
++                    hi += off;
++                    t = match self.m.types.get(t) {
++                        Type::LiteralStruct { elems, .. } => *elems.get(k)?,
++                        Type::Struct { body: Some(elems), .. } => *elems.get(k)?,
++                        _ => return None,
++                    };
++                }
++                Type::Array { len, elem } => {
++                    let stride = self.dl.alloc_size(&self.m.types, elem)?;
++                    match small(*idx) {
++                        Some(k) => {
++                            lo += k * stride;
++                            hi += k * stride;
++                        }
++                        None => hi += len.checked_sub(1)?.checked_mul(stride)?,
++                    }
++                    t = elem;
++                }
++                _ => return None,
++            }
++        }
++        Some((lo, hi))
++    }
++
+     fn callee_name(&self, callee: Value) -> Option<String> {
+         match callee {
+             Value::Global(GlobalId::Function(fi)) => Some(self.m.functions[fi as usize].common.name.clone()),
+@@ -1005,6 +1126,9 @@
+                 }
+                 let vt = self.value_type(*value);
+                 if self.m.types.is_ptr(vt) {
++                    if self.dead_pointer_slot(i) {
++                        return Ok(());
++                    }
+                     return Err(tracked::refuse("pointer-in-memory", "store ptr", None, "a pointer stored to memory"));
+                 }
+                 let p = self.ptr(*ptr)?;
+diff -ruN a/src/wgsl/mod.rs b/src/wgsl/mod.rs
+--- a/src/wgsl/mod.rs	2026-12-23 12:00:08.587112641 -0500
++++ b/src/wgsl/mod.rs	2026-12-23 12:00:08.604540634 -0500
+@@ -973,6 +973,7 @@
+                 primitive_type: None,
+                 tessellation: tessellated.as_ref().map(|t| t.0),
+                 max_vertex_amplification_count: 1,
++                depth_stencil_writes: None,
+             }),
+             bindings: Vec::new(),
+         },
+diff -ruN a/tests/stage/harness.rs b/tests/stage/harness.rs
+--- a/tests/stage/harness.rs	2026-12-23 12:00:08.590865732 -0500
++++ b/tests/stage/harness.rs	2026-12-23 12:00:08.609296617 -0500
+@@ -91,6 +91,7 @@
+             primitive_type: None,
+             tessellation: None,
+             max_vertex_amplification_count: 1,
++            depth_stencil_writes: None,
+         }),
+         bindings: Vec::new(),
+     }
+diff -ruN a/tests/wgsl/hooks.rs b/tests/wgsl/hooks.rs
+--- a/tests/wgsl/hooks.rs	2026-12-23 12:00:08.591965624 -0500
++++ b/tests/wgsl/hooks.rs	2026-12-23 12:00:08.610505272 -0500
+@@ -225,6 +225,7 @@
+             primitive_type: None,
+             tessellation: None,
+             max_vertex_amplification_count: 1,
++            depth_stencil_writes: None,
+         }),
+         bindings: Vec::new(),
+     };
+diff -ruN a/tests/wgsl/render.rs b/tests/wgsl/render.rs
+--- a/tests/wgsl/render.rs	2026-12-23 12:00:08.592223846 -0500
++++ b/tests/wgsl/render.rs	2026-12-23 12:00:08.610081541 -0500
+@@ -94,6 +94,7 @@
+             primitive_type: Some(3),
+             tessellation: None,
+             max_vertex_amplification_count: 1,
++            depth_stencil_writes: None,
+         }),
+         bindings: Vec::new(),
+     };

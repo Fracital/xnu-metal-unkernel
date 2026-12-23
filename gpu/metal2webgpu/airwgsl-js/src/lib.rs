@@ -240,6 +240,7 @@ fn request(j: &Value, blob: &[u8]) -> Result<(Vec<AirModule>, PipelineDesc), Str
                 primitive_type: j.get("primitive_type").and_then(Value::as_u64),
                 tessellation: None,
                 max_vertex_amplification_count: 1,
+                depth_stencil_writes: j.get("depth_stencil_writes").and_then(Value::as_bool),
             })
         }
         _ => {

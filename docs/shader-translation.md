@@ -120,3 +120,16 @@ in argument buffers (indirect command buffers), a pointer chased through a run-t
 **A refused shader** is a drop with its saved request and batch (`drops/`, `refused/`). A software path for one draw exists in principle: AirWgsl's own
 interpreter runs AIR (it is what the refinement check uses), so a refused compute kernel or fragment function could be run per thread on the CPU over
 read-back memory: thousands of times slower than the GPU, needs a rasterizer for draws, textures and samplers in software. Not built.
+
+Two refusals seen in macOS Studio (SecurityAgent's `custom_effect_fragment` and `mask_color_fragment`) are lifted by
+`third_party/AirWgsl/patches/0014-pointer-slots-early-tests-discard.patch`, and both still throw inside the translator before any WebGPU call when
+the proof fails (a dropped draw, counted in `st.n.droppedDraws`, as before):
+- `store ptr: [compiler:pointer-in-memory]` (`src/wgsl/emit.rs`, `dead_pointer_slot`): the shader stores a texture handle into a field of a
+  function-local object (`RB::Layer`) and never reads that field. The store is dropped when the destination is an `alloca` reached by GEPs, every
+  use of the alloca is a GEP, load or store, and no load overlaps the 8 stored bytes. A read of those bytes, or the address passed on, is still refused.
+- `early_fragment_tests` with `air.discard_fragment` (`src/stage/fragment.rs`, `depth_stencil_unobservable`): lowered when the pass has no depth or
+  stencil attachment, or when the request says `depth_stencil_writes: false` (`host/gpu.mjs`, `depthStencilWrites`: the draw's depth-stencil state
+  writes no depth and applies no stencil operation but keep). Metal's early tests and WebGPU's late ones differ for a discarding function only in
+  a depth or stencil write (or a stencil operation) a discarded fragment makes in Metal and not in WebGPU, so a draw that has none is exact. A draw
+  that can write (or one whose request does not say) is still refused. Not covered either way: occlusion queries (Metal counts a fragment that passed
+  the early tests and then discarded). `tests/gpu/refused-shaders.test.mjs` holds both.

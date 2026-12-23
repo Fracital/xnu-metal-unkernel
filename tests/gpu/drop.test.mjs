@@ -14,6 +14,8 @@ import { airwgsl, host, metallib, root, str, u64, f64, done } from './harness.mj
 const dir = process.env.XNU_DROPS, list = (d, x) => { try { return fs.readdirSync(path.join(dir, d)).filter((f) => f.endsWith(x)).map((f) => path.join(dir, d, f)); } catch { return []; } };
 const MASKS = ['', 'texture-formats-tier1,texture-formats-tier2', 'float32-filterable,float32-blendable', 'texture-formats-tier1,texture-formats-tier2,float32-filterable,float32-blendable'];
 const skip = dir ? false : 'XNU_DROPS is not set';
+// (a dropped batch needs robust.metal as a metallib, which harness.mjs metallib() makes with the Mac's clang and Foundation: no such compiler elsewhere)
+const skipBatch = skip || (process.platform === 'darwin' ? false : `needs macOS (metallib() builds msl2metallib.m with clang -framework Foundation); ${process.platform} runs only the refused requests`);
 
 test('refused requests are translated and make pipelines', { skip }, async (t) => {
   let unlinked = 0; t.after(() => { if (unlinked) t.diagnostic(`${unlinked} without their linked functions: not checked`); });
@@ -28,7 +30,11 @@ test('refused requests are translated and make pipelines', { skip }, async (t) =
     const H = await host({ env: { XNU_GPU_WITHOUT: without } }), d = H.g.device;
     for (const f of reqs) {
       const req = JSON.parse(fs.readFileSync(f)); req.features = [...d.features].sort(); if (H.g.math) { req.math = H.g.math; req.fast_math = true; }
-      const r = call('m2w_compile', Buffer.from(JSON.stringify(req)), fs.readFileSync(f.replace(/json$/, 'air')));
+      const air = fs.readFileSync(f.replace(/json$/, 'air'));
+      let r = call('m2w_compile', Buffer.from(JSON.stringify(req)), air);
+      // (a request saved before the host said whether the draw writes depth or stencil is refused for early fragment tests with a discard:
+      // made again here for a draw that does not, which is what the saved request cannot say; tests/gpu/refused-shaders.test.mjs holds both)
+      if (!r.ok && /early-fragment-tests/.test(r.refusal ?? '') && req.depth_stencil_writes === undefined) r = call('m2w_compile', Buffer.from(JSON.stringify({ ...req, depth_stencil_writes: false })), air);
       // (a request saved before linked functions were sent does not say what it links: gate.test.mjs, not here)
       if (/foreign-callee/.test(r.refusal ?? '') && !req.modules.some((m) => m.link)) { unlinked++; continue; }
       if (without && /HostUnsupported/.test(r.refusal ?? '')) continue;   // a masked host may say so (storage formats)
@@ -44,7 +50,7 @@ test('refused requests are translated and make pipelines', { skip }, async (t) =
   }
 });
 
-for (const file of list('drops', '.json')) test(`a dropped batch: ${path.basename(file)}`, { skip }, async () => {
+for (const file of list('drops', '.json')) test(`a dropped batch: ${path.basename(file)}`, { skip: skipBatch }, async () => {
   const drop = JSON.parse(fs.readFileSync(file)), raw = Buffer.from(drop.batch, 'base64'), cmds = [];
   for (let p = 0; p + 8 <= raw.length;) { const n = raw.readUInt32LE(p + 4); cmds.push([raw.readUInt32LE(p), raw.subarray(p + 8, p + n)]); p += n; }
   const n = (b, i) => Number(b.readBigUInt64LE(i * 8)), what = new Map(drop.objects.map((o) => [o.id, o]));
