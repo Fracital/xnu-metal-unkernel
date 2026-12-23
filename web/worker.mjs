@@ -537,6 +537,19 @@ self.onmessage = async ({ data: m }) => {
               raw.sealRevert(o.meta.disk);
             }
             const extra = o.meta?.extra ?? {};
+            if (extra.gpuStateLost) {
+              const why = 'GPU state was lost during snapshot capture';
+              print(`[snapshot] not resumed: ${why}; a normal boot instead\n`);
+              post({ type: 'resume', ok: false, why });
+              o.close();
+              o = null;
+            }
+          }
+          if (o) {
+            if (!o.isServer && o.meta.disk?.mode !== 'baked' && raw?.sealRevert) {
+              raw.sealRevert(o.meta.disk);
+            }
+            const extra = o.meta?.extra ?? {};
             const jit = await snap.readJit(o.src, o.meta, { codec: snap.codec });
             await k.restore(o.meta, snap.memoryWriter(o.src, o.meta, { codec: snap.codec, hash: snap.hash }), jit);
             const tMem = performance.now();
