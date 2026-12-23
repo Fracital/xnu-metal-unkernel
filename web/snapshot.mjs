@@ -7,10 +7,30 @@
 // seal; a resume cuts the overlay back to it. A snapshot is refused when its disk, the kernel build, the host code, the browser's GPU
 // or the boot options are not the saved ones; nothing is changed before every check has passed.
 import { fastHash } from '../host/fasthash.mjs';
-import { writeSnapshot, checkSnapshot, memoryWriter, readJit, readGpu, savedBytes, planesFromJson, drive } from '../host/snapfile.mjs';
+import * as snapfile from '../host/snapfile.mjs';
+import { hotFetchBytes } from './hotloader.mjs';
+
+const { writeSnapshot, checkSnapshot, memoryWriter, readJit, readGpu, savedBytes, planesFromJson, drive, MAGIC, SUM, TAIL } = snapfile;
+export const readFb = typeof snapfile.readFb === 'function' ? snapfile.readFb : () => null;
+export const fbToRgba = typeof snapfile.fbToRgba === 'function' ? snapfile.fbToRgba : null;
 
 export const FILE = 'machine.snap';
 export { savedBytes, planesFromJson, memoryWriter, readJit, readGpu };
+
+// Read only GPU blob 0 (JSON header) to compare facts before mutating guest memory with k.restore().
+export async function readGpuFacts(src, meta, { codec: c = codec } = {}) {
+  const sizes = meta?.gpu?.sizes;
+  if (!Array.isArray(sizes) || !sizes.length || !Array.isArray(meta?.mem)) return null;
+  const [rawLen, zLen] = sizes[0];
+  if (!rawLen || !zLen) return null;
+  let pos = MAGIC.length;
+  for (const part of meta.mem) pos += part[0];
+  pos += meta.jit?.zLen ?? 0;
+  const d = await c.decompress(src.read(zLen, pos), rawLen);
+  if (d.length !== rawLen) throw new Error('the GPU state header is damaged');
+  const parsed = JSON.parse(new TextDecoder().decode(d));
+  return parsed?.facts ?? null;
+}
 
 async function through(u8, Stream) {
   const s = new Stream('gzip'), w = s.writable.getWriter();
@@ -36,11 +56,21 @@ export async function codeHash() {
 
 const IGNORED_ENV = new Set(['XNU_TIMEOUT', 'XNU_STATS_MS', 'XNU_YIELD']);
 // what a saved machine belongs to
+async function hasLocalSnapshot() {
+  try {
+    const dir = await navigator.storage.getDirectory();
+    await dir.getFileHandle(FILE);
+    return true;
+  } catch {
+    return false;
+  }
+}
 export async function machineStamp({ kernel, kwemu, env, wisp, gpu, adapter, disk, mode, smp = null }) {
+  const needCode = await hasLocalSnapshot();
   return {
     // several CPUs: how many, and the build of the other CPUs' modules (a machine saved with another count or build is not resumed)
     cpus: smp?.ncpus ?? 0, smpBuild: smp?.others ? `${await sha(smp.others.kernel)}+${await sha(smp.others.kwemu)}` : null,
-    kind: 'page', kernel: await sha(kernel), kwemu: kwemu ? await sha(kwemu) : null, code: await codeHash(),
+    kind: 'page', kernel: await sha(kernel), kwemu: kwemu ? await sha(kwemu) : null, code: needCode ? await codeHash() : null,
     env: await sha(new TextEncoder().encode(JSON.stringify(Object.entries(env).filter(([k]) => !IGNORED_ENV.has(k)).sort()))),
     net: !!wisp, gpu: gpu ? { adapter, facts: gpu.facts } : null, disk, mode,
   };
@@ -84,4 +114,46 @@ export async function openMachine({ stamp, disk }) {
   if (r.refused) { h.close(); return r; }
   return { meta: r.meta, src, close: () => h.close() };
 }
+// Fetch and validate a pre-booted server snapshot (kind='server', gpu=null, baked disk).
+export async function openUrlSnapshot(url, { stamp, diskManifestSha = null, onProgress = null }) {
+  try {
+    const buf = await hotFetchBytes(url, onProgress);
+    const size = buf.byteLength;
+    if (size < MAGIC.length + TAIL) return { refused: 'not a snapshot (too short)' };
+    if (new TextDecoder().decode(buf.subarray(0, 8)) !== MAGIC) return { refused: 'not a snapshot' };
+    const sum = hash.create();
+    sum.update(buf.subarray(0, size - SUM));
+    const tail = buf.subarray(size - TAIL, size);
+    const got = sum.digest();
+    for (let i = 0; i < SUM; i++) {
+      if (got[i] !== tail[4 + i]) return { refused: 'damaged (its checksum differs)' };
+    }
+    const hlen = new DataView(tail.buffer, tail.byteOffset, 4).getUint32(0, true);
+    const meta = JSON.parse(new TextDecoder().decode(buf.subarray(size - TAIL - hlen, size - TAIL)));
+    if (meta.version !== 2) return { refused: `snapshot version ${meta.version}` };
+    if (meta.codec !== codec.name || meta.hash !== hash.name) {
+      return { refused: `another host's file (${meta.codec}/${meta.hash}, here ${codec.name}/${hash.name})` };
+    }
+    const ms = meta.stamp || {};
+    if (ms.kind !== 'server') return { refused: `not a server snapshot (kind=${ms.kind})` };
+    if (ms.cpus !== stamp.cpus) return { refused: `cpus mismatch (saved ${ms.cpus}, now ${stamp.cpus})` };
+    if (ms.smpBuild !== stamp.smpBuild) return { refused: `smpBuild mismatch` };
+    if (ms.kernel !== stamp.kernel) return { refused: `kernel mismatch` };
+    if (ms.kwemu !== stamp.kwemu) return { refused: `kwemu mismatch` };
+    const modeOk = ms.mode === stamp.mode || (ms.mode === 'multi' && stamp.mode === 'auto');
+    if (!modeOk) return { refused: `mode mismatch (saved ${ms.mode}, now ${stamp.mode})` };
+    if (diskManifestSha) {
+      const want = String(diskManifestSha).slice(0, 16);
+      const got = typeof meta.disk?.manifestSha === 'string' ? meta.disk.manifestSha.slice(0, 16) : null;
+      if (got !== want) {
+        return { refused: `disk manifest mismatch (snapshot ${got ?? 'none'}, bundle ${want})` };
+      }
+    }
+    const src = { size, read: (len, pos) => buf.subarray(pos, pos + len) };
+    return { meta, src, isServer: true, close() {} };
+  } catch (e) {
+    return { refused: `failed to load url snapshot (${e?.message || e})` };
+  }
+}
+
 export async function removeMachine() { const dir = await navigator.storage.getDirectory(); await dir.removeEntry(FILE).catch(() => {}); }

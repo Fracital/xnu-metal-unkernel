@@ -29,7 +29,32 @@ import { hfsRootOwn, hfsQuick } from '../host/hfs-rootown.mjs';
 import { flowsOf, resetFlows, resumeWaitMs } from '../host/snapshot.mjs';
 import * as snap from './snapshot.mjs';
 
+import { hotFetchBytes } from './hotloader.mjs';
+
 const post = (m) => self.postMessage(m);
+function formatError(e) {
+  if (!e) return String(e);
+  const msg = e.message ? `${e.name || 'Error'}: ${e.message}` : String(e);
+  const stack = e.stack ? String(e.stack) : '';
+  if (!stack) return msg;
+  // Firefox's Error.prototype.stack omits "Name: message", so prepend it when missing.
+  return e.message && stack.includes(e.message) ? stack : `${msg}\n${stack}`;
+}
+function diffGpuFacts(saved, here) {
+  if (!saved || !here || JSON.stringify(saved) === JSON.stringify(here)) return null;
+  const parts = [];
+  const sFeat = new Set(saved.features ?? []);
+  const hFeat = new Set(here.features ?? []);
+  const missFeat = [...sFeat].filter((f) => !hFeat.has(f));
+  const extraFeat = [...hFeat].filter((f) => !sFeat.has(f));
+  if (missFeat.length) parts.push(`missing features: ${missFeat.join(', ')}`);
+  if (extraFeat.length) parts.push(`extra features: ${extraFeat.join(', ')}`);
+  const sWgsl = JSON.stringify(saved.wgsl_language_features ?? []);
+  const hWgsl = JSON.stringify(here.wgsl_language_features ?? []);
+  if (sWgsl !== hWgsl) parts.push(`wgsl_language_features differ (saved ${sWgsl}, host ${hWgsl})`);
+  if (JSON.stringify(saved.limits ?? {}) !== JSON.stringify(here.limits ?? {})) parts.push('limits differ');
+  return parts.length ? parts.join('; ') : 'features or limits differ';
+}
 // Batch console output: the kernel prints in small pieces, a message each is slow.
 let pending = '';
 let tail = '';   // the console's last 4 KiB: a snapshot keeps it (the resumed page shows the prompt the machine was at)
@@ -37,20 +62,7 @@ const print = (s) => { tail = (tail + s).slice(-4096); pending += s; if (pending
 const flush = () => { if (pending) { post({ type: 'out', text: pending }); pending = ''; } };
 
 async function fetchBytes(url, onProgress = null) {
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
-  const total = Number(r.headers.get('content-length')) || 0;
-  if (!onProgress || !r.body || !total) return new Uint8Array(await r.arrayBuffer());
-  const out = new Uint8Array(total), reader = r.body.getReader();
-  let at = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (at + value.length > out.length) return new Uint8Array(await new Response(new Blob([out.subarray(0, at), value])).arrayBuffer());
-    out.set(value, at); at += value.length;
-    onProgress(at, total);
-  }
-  return at === total ? out : out.slice(0, at);
+  return hotFetchBytes(url, onProgress);
 }
 
 // Before each boot: are the image's files root:wheel already, and did make-disk.sh prepare it for a multi-user boot
@@ -169,15 +181,35 @@ async function lazyDev(source, ro, persist = true, useCache = true) {
   const { lazyDisk, opfsOverlay } = await import('./lazydisk.mjs');
   const { opfsCache } = await import('./diskcache.mjs');
   const key = typeof source === 'string' ? source : `${source.name}-${source.size}-${source.lastModified}`;
+  const isBakedOsBundle = typeof source === 'string' && /\/macos-studio\/os-bundle\/manifest\.json(?:\?|$)/.test(source);
   const ov = persist && !ro ? await opfsOverlay(key) : null;
-  const cache = useCache ? await opfsCache(key) : null;
+  if (isBakedOsBundle && ov) {
+    let hasSnap = true;
+    try {
+      const dir = await navigator.storage.getDirectory();
+      await dir.getFileHandle(snap.FILE);
+    } catch {
+      hasSnap = false;
+    }
+    if (!hasSnap) {
+      try { ov.data.truncate(0); ov.data.flush(); } catch {}
+      try { ov.index.truncate(0); ov.index.flush(); } catch {}
+      try { if (ov.epoch) { ov.epoch.truncate(0); ov.epoch.flush(); } } catch {}
+    }
+  }
+  const cache = isBakedOsBundle ? null : (useCache ? await opfsCache(key) : null);
   const dev = lazyDisk(source, { ro, persist: ov, cache });
   dev.key = key;
-  try {
-    const r = checkDisk(dev, dev.name);
-    dev.multiUserReady = r.found; dev.prepCurrent = r.prepCurrent;
-    if (r.changed) post({ type: 'status', text: `${dev.name}: files of uid ${r.uid} made root:wheel (${r.changed})` });
-  } catch (e) { post({ type: 'status', text: `${dev.name}: not HFS+ (${e.message})` }); }
+  if (isBakedOsBundle) {
+    dev.multiUserReady = true;
+    dev.prepCurrent = true;
+  } else {
+    try {
+      const r = checkDisk(dev, dev.name);
+      dev.multiUserReady = r.found; dev.prepCurrent = r.prepCurrent;
+      if (r.changed) post({ type: 'status', text: `${dev.name}: files of uid ${r.uid} made root:wheel (${r.changed})` });
+    } catch (e) { post({ type: 'status', text: `${dev.name}: not HFS+ (${e.message})` }); }
+  }
   post({ type: 'status', text: `${dev.name}: ${(dev.size / 2 ** 30).toFixed(1)} GB ${dev.udif ? 'disk image' : 'raw image'} read on demand${ov ? ', changes kept in browser storage' : ', changes kept in memory'}${cache ? ', reads cached in browser storage' : ''}` });
   return dev;
 }
@@ -305,6 +337,46 @@ self.onmessage = async ({ data: m }) => {
       post({ type: 'build', build: m.fallback.build });
       m.fallback = null;
     }
+    const ro = !!m.env.XNU_DISK_RO;
+    // Start disk (block stream WebSockets + hotBlocks), Wisp net stack, GPU Worker,
+    // and all 4 WASM fetches in parallel instead of serially.
+    const diskPromise = (m.diskUrl || (m.diskFile && m.lazy))
+      ? lazyDev(m.diskUrl || m.diskFile, ro, m.diskUrl ? m.persist === true : true, m.cache !== false)
+      : null;
+    const netPromise = m.wisp
+      ? Promise.all([
+          import(new URL('../vendor/net.mjs', import.meta.url).href),
+          import(new URL('../vendor/net-wisp.mjs', import.meta.url).href),
+        ]).then(([{ NetStack }, { wispBackend }]) => {
+          const stack = new NetStack({ backend: wispBackend(m.wisp, { eager: true }), log: (t) => print(t + '\n') });
+          post({ type: 'status', text: `network: Wisp ${m.wisp}` });
+          netRef = stack;
+          return stack;
+        })
+      : null;
+    let earlyGpuSab = null;
+    const gpuPromise = (m.gpu && self.navigator?.gpu && m.cpus >= 1)
+      ? import('../host/smp/gpu-channel.mjs').then(async ({ gpuChannel, gpuChannelBuffer }) => {
+          const sab = gpuChannelBuffer();
+          earlyGpuSab = sab;
+          gpuWorker = new Worker(new URL('./gpu-worker.mjs', import.meta.url), { type: 'module', name: 'gpu' });
+          const ready = new Promise((res, rej) => {
+            gpuWorker.onmessage = ({ data: g }) => {
+              if (g.type === 'print') print(g.text);
+              else if (g.type === 'gpuReply') { const r = gpuReplies.get(g.id); gpuReplies.delete(g.id); r?.(g); }
+              else if (g.type === 'ready') res(g);
+              else if (g.type === 'failed') rej(new Error(g.message));
+              else post(g);
+            };
+            gpuWorker.onerror = (e) => rej(new Error(`the GPU Worker: ${e.message}`));
+          });
+          gpuWorker.postMessage({ type: 'start', gpu: { ...m.gpu }, env: m.env, sab }, m.gpu.canvas ? [m.gpu.canvas] : []);
+          const g = await ready;
+          post({ type: 'status', text: `host GPU: WebGPU in its own Worker${g.translator ? '' : ' (no shader translator)'}` });
+          return { g, sab, gpuChannel };
+        })
+      : null;
+
     post({ type: 'status', text: 'downloading the kernel' });
     const got = new Map(); let lastShown = 0;
     const progress = (url) => (at, total) => {
@@ -313,31 +385,43 @@ self.onmessage = async ({ data: m }) => {
       let a = 0, z = 0; for (const [x, y] of got.values()) { a += x; z += y; }
       post({ type: 'status', text: `downloading the kernel: ${(a / 2 ** 20).toFixed(0)} of ${(z / 2 ** 20).toFixed(0)} MB`, progress: { phase: 'kernel', done: a, total: z } });
     };
-    let kernel, kwemu;
-    try { [kernel, kwemu] = await Promise.all([fetchBytes(m.kernelUrl, progress(m.kernelUrl)), fetchBytes(m.kwemuUrl, progress(m.kwemuUrl))]); }
-    catch (e) {   // web/compat.mjs plan(): a build without the 32-bit kernel (build/xnu32.wasm): the memory64 one
+    const sib = (u, a, b) => u.replace(new RegExp(a.replace('.', '\\.') + '$'), b);
+    const wantOtherCpus = m.cpus >= 2;
+    let kernel, kwemu, otherKernel = null, otherKwemu = null;
+    try {
+      if (wantOtherCpus) {
+        const uk = sib(m.kernelUrl, 'xnu.wasm', 'xnu-cpu.wasm');
+        const uw = sib(m.kwemuUrl, 'kwemu.wasm', 'kwemu-cpu.wasm');
+        [kernel, kwemu, otherKernel, otherKwemu] = await Promise.all([
+          fetchBytes(m.kernelUrl, progress(m.kernelUrl)),
+          fetchBytes(m.kwemuUrl, progress(m.kwemuUrl)),
+          fetchBytes(uk, progress(uk)),
+          fetchBytes(uw, progress(uw)),
+        ]);
+      } else {
+        [kernel, kwemu] = await Promise.all([
+          fetchBytes(m.kernelUrl, progress(m.kernelUrl)),
+          fetchBytes(m.kwemuUrl, progress(m.kwemuUrl)),
+        ]);
+      }
+    } catch (e) {   // web/compat.mjs plan(): a build without the 32-bit kernel (build/xnu32.wasm): the memory64 one
       if (!m.fallback) throw new Error(`${e.message}${/xnu32/.test(m.kernelUrl) ? ' (this browser needs the 32-bit-memory kernel, tools/xnu-link/lower32.sh, which this site does not serve)' : ''}`);
       post({ type: 'status', text: `no ${m.kernelUrl}: loading the memory64 kernel` });
       [kernel, kwemu] = await Promise.all([fetchBytes(m.fallback.kernelUrl), fetchBytes(m.fallback.kwemuUrl)]);
       post({ type: 'build', build: m.fallback.build });
     }
-    // ?cpus=N (N >= 2): a kernel built for several CPUs (XNU_SMP=1; ?kernel= its shared/xnu.wasm): the other CPUs' instances,
-    // xnu-cpu.wasm and kwemu-cpu.wasm next to it, run in Workers of their own (host/smp/cpus.mjs)
     let smp = null;
     if (m.cpus >= 1) {
-      const sib = (u, a, b) => u.replace(new RegExp(a.replace('.', '\\.') + '$'), b);
-      const others = m.cpus < 2 ? null : await Promise.all([fetchBytes(sib(m.kernelUrl, 'xnu.wasm', 'xnu-cpu.wasm')), fetchBytes(sib(m.kwemuUrl, 'kwemu.wasm', 'kwemu-cpu.wasm'))]);
-      smp = { cpu: 0, ncpus: m.cpus, others: others && { kernel: others[0], kwemu: others[1], env: { ...m.env } } };
+      smp = { cpu: 0, ncpus: m.cpus, others: otherKernel && otherKwemu ? { kernel: otherKernel, kwemu: otherKwemu, env: { ...m.env } } : null };
     }
     const tFetch = performance.now();
     const mem64 = moduleMemory64(kernel);
     m.env.XNU_DRAM_MIB = String(pickDram(m.env, m.compat || {}, { desktop: mem64 && (!!m.gpu || fullBoot(m)) }).mib);
     const gpuNotice = m.gpu && !mem64 ? gpu32Notice(m.compat || {}) : null;
     if (gpuNotice) print(`[gpu] ${gpuNotice}\n`);
-    const ro = !!m.env.XNU_DISK_RO;
     if (m.diskFile || m.diskName || m.diskUrl) post({ type: 'status', text: 'opening the disk', progress: { phase: 'disk' } });
     if (m.diskFile && m.direct) raw = fileDisk(m.diskFile, ro);
-    else if (m.diskUrl || (m.diskFile && m.lazy)) raw = await lazyDev(m.diskUrl || m.diskFile, ro, true, m.cache !== false);
+    else if (diskPromise) raw = await diskPromise;
     else if (m.diskFile || m.diskName) {
       try { raw = await opfsDisk(m.diskFile, m.diskName || 'disk.img', ro); }
       catch (e) {   // no OPFS here (a private window, WebKit's ephemeral storage, the quota): read the image in place
@@ -361,33 +445,11 @@ self.onmessage = async ({ data: m }) => {
       post({ type: 'mode', mode: multi ? 'multi' : 'single', prep });
       post({ type: 'status', text: multi ? (prep ? 'multi-user (preparing this image from single-user first)' : 'multi-user boot') : 'single-user boot' });
     }
-    let net = null;
-    if (m.wisp) {
-      const { NetStack } = await import('/vendor/net.mjs');
-      const { wispBackend } = await import('/vendor/net-wisp.mjs');
-      net = new NetStack({ backend: wispBackend(m.wisp), log: (t) => print(t + '\n') });
-      post({ type: 'status', text: `network: Wisp ${m.wisp}` });
-      netRef = net;
-    }
-    let gpu = null, gpuMem = null, gpuSab = null;
-    if (m.gpu && self.navigator?.gpu && smp) {
-      // several CPUs: the host GPU in a Worker of its own (host/smp/gpu-channel.mjs says why), every CPU calls it directly
-      const { gpuChannel, gpuChannelBuffer } = await import('../host/smp/gpu-channel.mjs');
-      gpuSab = gpuChannelBuffer();
-      gpuWorker = new Worker(new URL('./gpu-worker.mjs', import.meta.url), { type: 'module', name: 'gpu' });
-      const ready = new Promise((res, rej) => {
-        gpuWorker.onmessage = ({ data: g }) => {
-          if (g.type === 'print') print(g.text);
-          else if (g.type === 'gpuReply') { const r = gpuReplies.get(g.id); gpuReplies.delete(g.id); r?.(g); }
-          else if (g.type === 'ready') res(g);
-          else if (g.type === 'failed') rej(new Error(g.message));
-          else post(g);                           // status, gpuFrame, gpuStats: for the page
-        };
-        gpuWorker.onerror = (e) => rej(new Error(`the GPU Worker: ${e.message}`));
-      });
-      gpuWorker.postMessage({ type: 'start', gpu: { ...m.gpu }, env: m.env, sab: gpuSab }, m.gpu.canvas ? [m.gpu.canvas] : []);
-      const g = await ready;
-      post({ type: 'status', text: `host GPU: WebGPU in its own Worker${g.translator ? '' : ' (no shader translator)'}` });
+    const net = netPromise ? await netPromise : null;
+    let gpu = null, gpuMem = null, gpuSab = earlyGpuSab;
+    if (gpuPromise && smp) {
+      const { g, sab, gpuChannel } = await gpuPromise;
+      gpuSab = sab;
       gpu = gpuChannel(gpuSab, () => smpArea(), 0, (t) => print(t + '\n'));
       smp.gpuChannel = gpuSab;
       gpuAdapter = () => g.adapter; gpu.facts = g.facts;
@@ -438,31 +500,73 @@ self.onmessage = async ({ data: m }) => {
     if (m.resume) {
       post({ type: 'status', text: 'resuming the saved machine', progress: { phase: 'boot' } });
       const t1 = performance.now();
-      const o = await snap.openMachine({ stamp, disk: (d) => (!raw?.sealCheck ? 'this boot has no disk that keeps changes' : d.key !== raw.key ? `another disk image (${d.key})` : raw.sealCheck(d)) });
+      let o = await snap.openMachine({ stamp, disk: (d) => (!raw?.sealCheck ? 'this boot has no disk that keeps changes' : d.key !== raw.key ? `another disk image (${d.key})` : raw.sealCheck(d)) });
+      if (o.refused && m.snapshotUrl) {
+        post({ type: 'status', text: 'downloading pre-booted macOS snapshot', progress: { phase: 'boot' } });
+        let lastSnapShown = 0;
+        o = await snap.openUrlSnapshot(m.snapshotUrl, {
+          stamp,
+          diskManifestSha: raw?.manifestGen || raw?.manifestSha || null,
+          onProgress: (at, total) => {
+            const t = performance.now();
+            if (t - lastSnapShown < 150) return;
+            lastSnapShown = t;
+            post({ type: 'status', text: `downloading pre-booted macOS snapshot: ${(at / 2 ** 20).toFixed(0)} of ${(total / 2 ** 20).toFixed(0)} MB`, progress: { phase: 'boot', done: at, total } });
+          },
+        });
+      }
       if (o.refused) {
+        if (raw?.resetOverlay) raw.resetOverlay();
         print(`[snapshot] not resumed: ${o.refused}; a normal boot instead\n`);
         post({ type: 'resume', ok: false, why: o.refused });
       } else {
         try {
-          raw.sealRevert(o.meta.disk);
-          const jit = await snap.readJit(o.src, o.meta, { codec: snap.codec });
-          await k.restore(o.meta, snap.memoryWriter(o.src, o.meta, { codec: snap.codec, hash: snap.hash }), jit);
-          const tMem = performance.now();
-          const g = await snap.readGpu(o.src, o.meta, { codec: snap.codec });
-          if (g) { try { await gpu.load(g); } finally { g.close(); } }
-          const pl = snap.planesFromJson(o.meta);
-          if (pl) planes.load(pl);
-          const flows = netRef ? resetFlows(netRef, o.meta.extra.flows ?? []) : 0;
-          const wait = resumeWaitMs(BigInt(o.meta.utcNs), BigInt(Date.now()) * 1000000n);
-          if (wait) await new Promise((r) => setTimeout(r, wait));   // the guest's random generators reseed (host/snapshot.mjs)
-          if (o.meta.extra.tail) { print(o.meta.extra.tail); flush(); }
-          const f = o.meta.extra.fb; if (f) fbSend(...f);
-          gpu?.showAgain();
-          resumed = { ok: true, ms: Math.round(performance.now() - t1), memMs: Math.round(tMem - t1), waitMs: wait, flows, mib: Math.round(snap.savedBytes(o.meta) / 2 ** 20) };
-          post({ type: 'resume', ...resumed });
+          if (o.isServer && gpu?.facts && o.meta?.gpu?.sizes?.length && typeof snap.readGpuFacts === 'function') {
+            const savedFacts = await snap.readGpuFacts(o.src, o.meta, { codec: snap.codec });
+            const whyGpu = diffGpuFacts(savedFacts, gpu.facts);
+            if (whyGpu) {
+              const why = `another GPU (${whyGpu})`;
+              print(`[snapshot] not resumed: ${why}; a normal boot instead\n`);
+              post({ type: 'resume', ok: false, why });
+              o.close();
+              o = null;
+            }
+          }
+          if (o) {
+            if (!o.isServer && o.meta.disk?.mode !== 'baked' && raw?.sealRevert) {
+              raw.sealRevert(o.meta.disk);
+            }
+            const extra = o.meta?.extra ?? {};
+            const jit = await snap.readJit(o.src, o.meta, { codec: snap.codec });
+            await k.restore(o.meta, snap.memoryWriter(o.src, o.meta, { codec: snap.codec, hash: snap.hash }), jit);
+            const tMem = performance.now();
+            const g = await snap.readGpu(o.src, o.meta, { codec: snap.codec });
+            if (g && gpu) { try { await gpu.load(g); } finally { g.close(); } }
+            const pl = snap.planesFromJson(o.meta);
+            if (pl) planes.load(pl);
+            const flows = netRef ? resetFlows(netRef, extra.flows ?? []) : 0;
+            const wait = resumeWaitMs(BigInt(o.meta.utcNs), BigInt(Date.now()) * 1000000n);
+            if (wait) await new Promise((r) => setTimeout(r, wait));   // the guest's random generators reseed (host/snapshot.mjs)
+            if (extra.tail) { print(extra.tail); flush(); }
+            const savedFb = typeof snap.readFb === 'function' ? await snap.readFb(o.src, o.meta, { codec: snap.codec }) : null;
+            if (savedFb && typeof snap.fbToRgba === 'function') {
+              const out = snap.fbToRgba(savedFb);
+              fbLast = performance.now(); fbPending = null;
+              self.postMessage({ type: 'fb', width: savedFb.width, height: savedFb.height, rgba: out.buffer }, [out.buffer]);
+            } else {
+              const f = extra.fb;
+              if (Array.isArray(f) && typeof f[0] === 'number') fbSend(...f);
+            }
+            if (g && gpu) gpu.showAgain();
+            resumed = { ok: true, server: !!o.isServer, ms: Math.round(performance.now() - t1), memMs: Math.round(tMem - t1), waitMs: wait, flows, mib: Math.round(snap.savedBytes(o.meta) / 2 ** 20), hasSavedFramebuffer: !!savedFb };
+            post({ type: 'resume', ...resumed });
+          }
         } catch (e) {
-          throw new Error(`the saved machine could not be restored (${e && e.message || e}); open the page without ?resume=1 for a normal boot`);
-        } finally { o.close(); }
+          const inner = formatError(e);
+          const err = new Error(`the saved machine could not be restored (${e && e.message || e}); open the page without ?resume=1 for a normal boot`);
+          err.stack = `${err.name}: ${err.message}\n${inner}`;
+          throw err;
+        } finally { if (o) o.close(); }
       }
     }
     post({ type: 'status', text: resumed ? 'resumed' : 'booting' });
@@ -485,7 +589,7 @@ self.onmessage = async ({ data: m }) => {
     });
   } catch (e) {
     flush();
-    post({ type: 'error', message: String(e && e.stack || e) });
+    post({ type: 'error', message: formatError(e) });
   } finally {
     raw?.close();
   }
