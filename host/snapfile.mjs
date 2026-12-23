@@ -3,8 +3,8 @@
 //   hash   { name, create() -> { update(bytes | string), digest() -> 32 bytes } }                    sha256 in Node, host/fasthash.mjs in the page
 //   out    (bytes) => void, appends to the file being written (sequential)
 //   src    { size, read(length, position) -> Uint8Array }, synchronous (a file descriptor, an OPFS FileSystemSyncAccessHandle)
-// The layout (XNUWSNP2): "XNUWSNP2", parts (each one compressed block: the memory's runs, kwemu's JIT modules, the host GPU's state),
-// the header (JSON: what the parts are), u32 its length, the checksum of all that (32 bytes).
+// The layout (XNUWSNP2): "XNUWSNP2", parts (each one compressed block: the memory's runs, kwemu's JIT modules, the host GPU's state,
+// optionally the last presented framebuffer), the header (JSON: what the parts are), u32 its length, the checksum of all that (32 bytes).
 // Where a codec is asynchronous (a Promise from compress/decompress) the functions here return a Promise; where it is not, they finish
 // before they return (the kernel's synchronous fiber loop cannot wait): drive() does that.
 import { stampMismatch } from './snapshot.mjs';
@@ -69,12 +69,12 @@ function b64(u8) { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += 
 function unb64(s) { const bin = atob(s), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; }
 
 // The file's body, as a generator (it yields a Promise where it waits: a part's compression, a texture read back, and is given what it resolved to).
-// state: { meta, memory: Uint8Array, jit, gpu (host/gpustate.mjs), planes }; opts: { codec, hash, out, id, stamp, extra, disk, touched }.
-// -> { raw, packed, runs, gpuMs }
+// state: { meta, memory: Uint8Array, jit, gpu (host/gpustate.mjs), fb ({ format, width, height, stride, pixels }), planes }; opts: { codec, hash, out, id, stamp, extra, disk, touched }.
+// -> { raw, packed, runs, gpuMs, fb }
 export function* writeSnapshot(state, { codec, hash, out: sink, id, stamp = {}, extra = {}, disk = null, touched = null }) {
   const u8 = state.memory, sum = hash.create();
-  let packed = 0, raw = 0;
-  const out = (b) => { sum.update(b); sink(b); };
+  let packed = 0, raw = 0, offset = 0;
+  const out = (b) => { sum.update(b); sink(b); offset += b.length; };
   let packMs = 0;
   const part = function* (b) { const t = performance.now(); const z = yield codec.compress(b); packMs += performance.now() - t; out(z); packed += z.length; return z.length; };
   out(new TextEncoder().encode(MAGIC));
@@ -118,11 +118,41 @@ export function* writeSnapshot(state, { codec, hash, out: sink, id, stamp = {}, 
     for (const it = state.gpu.textures(); ;) { const r = yield it.next(); if (r.done) break; yield* add(r.value); }
     gpu.ms = Math.round(performance.now() - t1);
   }
-  const header = new TextEncoder().encode(JSON.stringify({ ...state.meta, id, codec: codec.name, hash: hash.name, memSha: mh.hex(), mem, jit, gpu, planes: planesToJson(state.planes), disk, stamp, extra }));
+  let fb = null;
+  if (state.fb?.pixels?.byteLength) {
+    const f = state.fb;
+    const format = f.format || 'bgra8';
+    if (format !== 'bgra8' && format !== 'rgba8') throw new Error(`unsupported framebuffer format (${format})`);
+    const width = f.width >>> 0;
+    const height = f.height >>> 0;
+    const stride = (f.stride ?? width * 4) >>> 0;
+    const px = f.pixels instanceof Uint8Array
+      ? f.pixels
+      : new Uint8Array(f.pixels.buffer, f.pixels.byteOffset, f.pixels.byteLength);
+    if (!width || !height || stride < width * 4 || px.byteLength < height * stride) {
+      throw new Error(`invalid framebuffer (${width}x${height} stride=${stride} bytes=${px.byteLength})`);
+    }
+    const rawLen = height * stride;
+    const fbOffset = offset;
+    const slice = px.byteLength === rawLen ? px : px.subarray(0, rawLen);
+    const zLen = yield* part(slice);
+    fb = {
+      part: 'fb',
+      format,
+      width,
+      height,
+      stride,
+      encoding: codec.name,
+      offset: fbOffset,
+      rawLen,
+      zLen,
+    };
+  }
+  const header = new TextEncoder().encode(JSON.stringify({ ...state.meta, id, codec: codec.name, hash: hash.name, memSha: mh.hex(), mem, jit, gpu, fb, planes: planesToJson(state.planes), disk, stamp, extra }));
   const len = new Uint8Array(4); new DataView(len.buffer).setUint32(0, header.length, true);
   out(header); out(len);
   sink(sum.digest());
-  return { raw, packed, runs: runs.length, gpuMs: gpu?.ms, scanMs: Math.round(scanMs), packMs: Math.round(packMs) };
+  return { raw, packed, runs: runs.length, gpuMs: gpu?.ms, fb, scanMs: Math.round(scanMs), packMs: Math.round(packMs) };
 }
 
 // { meta } of a file that checks out, or { refused: why }; changes nothing. stamp: this machine's. disk(meta.disk) -> why not, or null.
@@ -156,13 +186,33 @@ export const savedBytes = (meta) => meta.mem.reduce((a, [, ...runs]) => a + runs
 export function memoryWriter(src, meta, { codec, hash }) {
   return (u8) => drive((function* () {
     const mh = memoryHasher(u8.byteLength, hash);
-    let pos = MAGIC.length;
-    for (const [zLen, ...runs] of meta.mem) {
-      let n0 = 0; for (let i = 1; i < runs.length; i += 2) n0 += runs[i];
-      const d = yield codec.decompress(src.read(zLen, pos), n0); pos += zLen;
-      let n = 0;
-      for (let i = 0; i < runs.length; i += 2) { u8.set(d.subarray(n, n + runs[i + 1]), runs[i]); n += runs[i + 1]; mh.add([runs[i], runs[i + 1]], u8); }
-      if (n !== d.length) throw new Error(`a part of ${d.length} bytes, expected ${n}`);
+    if (codec.sync) {
+      let pos = MAGIC.length;
+      for (const [zLen, ...runs] of meta.mem) {
+        let n0 = 0; for (let i = 1; i < runs.length; i += 2) n0 += runs[i];
+        const d = yield codec.decompress(src.read(zLen, pos), n0); pos += zLen;
+        let n = 0;
+        for (let i = 0; i < runs.length; i += 2) { u8.set(d.subarray(n, n + runs[i + 1]), runs[i]); n += runs[i + 1]; mh.add([runs[i], runs[i + 1]], u8); }
+        if (n !== d.length) throw new Error(`a part of ${d.length} bytes, expected ${n}`);
+      }
+    } else {
+      const ahead = 4, pending = [];
+      let pos = MAGIC.length, i = 0;
+      const start = (idx) => {
+        const [zLen, ...runs] = meta.mem[idx];
+        let n0 = 0; for (let k = 1; k < runs.length; k += 2) n0 += runs[k];
+        const raw = src.read(zLen, pos); pos += zLen;
+        pending.push({ runs, p: codec.decompress(raw, n0) });
+      };
+      while (i < meta.mem.length && pending.length < ahead) start(i++);
+      while (pending.length) {
+        const { runs, p } = pending.shift();
+        if (i < meta.mem.length) start(i++);
+        const d = yield p;
+        let n = 0;
+        for (let k = 0; k < runs.length; k += 2) { u8.set(d.subarray(n, n + runs[k + 1]), runs[k]); n += runs[k + 1]; mh.add([runs[k], runs[k + 1]], u8); }
+        if (n !== d.length) throw new Error(`a part of ${d.length} bytes, expected ${n}`);
+      }
     }
     if (mh.hex() !== meta.memSha) throw new Error('the restored memory differs from the saved one');
   })());
@@ -197,8 +247,78 @@ export function readGpu(src, meta, { codec }) {
   const text = (u) => new TextDecoder().decode(u);
   if (codec.sync) return { json: text(check(0, one(0))), blob: (i) => check(i + 1, one(i + 1)), close() {} };
   return (async () => {
-    const all = [];
-    for (let i = 0; i < meta.gpu.sizes.length; i++) all.push(check(i, await one(i)));
+    const all = new Array(meta.gpu.sizes.length);
+    const ahead = 4;
+    let next = 0;
+    const worker = async () => {
+      while (next < meta.gpu.sizes.length) {
+        const i = next++;
+        all[i] = check(i, await one(i));
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(ahead, meta.gpu.sizes.length) }, worker));
     return { json: text(all[0]), blob: (i) => all[i + 1], close() { all.length = 0; } };
   })();
+}
+
+const gpuLenOf = (meta) => (meta.gpu ? meta.gpu.sizes.reduce((a, [, z]) => a + z, 0) : 0);
+export const fbAt = (meta) => {
+  if (meta.fb && typeof meta.fb.offset === 'number') return meta.fb.offset;
+  return jitAt(meta) + (meta.jit?.zLen ?? 0) + gpuLenOf(meta);
+};
+
+// the saved last presented framebuffer ({ format, width, height, stride, pixels: Uint8Array }) or null;
+// a Promise where the codec is asynchronous.
+export function readFb(src, meta, { codec }) {
+  if (!meta.fb) return null;
+  const f = meta.fb;
+  const format = f.format || 'bgra8';
+  if (format !== 'bgra8' && format !== 'rgba8') throw new Error(`unsupported framebuffer format (${format})`);
+  if (f.encoding && f.encoding !== codec.name) {
+    throw new Error(`framebuffer encoding mismatch (${f.encoding}, here ${codec.name})`);
+  }
+  const off = fbAt(meta);
+  return drive((function* () {
+    const d = yield codec.decompress(src.read(f.zLen, off), f.rawLen);
+    if (d.length !== f.rawLen) throw new Error(`framebuffer size mismatch (${d.length}, expected ${f.rawLen})`);
+    const pixels = new Uint8Array(d.buffer.byteLength === d.length ? d.buffer : d.buffer.slice(d.byteOffset, d.byteOffset + d.length));
+    return {
+      format,
+      width: f.width >>> 0,
+      height: f.height >>> 0,
+      stride: (f.stride ?? f.width * 4) >>> 0,
+      pixels,
+    };
+  })());
+}
+
+// Convert a saved framebuffer ({ format, width, height, stride, pixels }) into opaque RGBA Uint32Array for canvas putImageData.
+export function fbToRgba(fb) {
+  const { width: w, height: h, stride, format = 'bgra8', pixels } = fb;
+  const out = new Uint32Array(w * h);
+  const swap = format !== 'rgba8';
+  if ((pixels.byteOffset & 3) === 0 && (stride & 3) === 0) {
+    const src = new Uint32Array(pixels.buffer, pixels.byteOffset, (stride >> 2) * h);
+    const sw = stride >> 2;
+    for (let y = 0; y < h; y++) {
+      const so = y * sw, d = y * w;
+      for (let x = 0; x < w; x++) {
+        const v = src[so + x];
+        out[d + x] = swap
+          ? (0xff000000 | ((v & 0xff) << 16) | (v & 0xff00) | ((v >>> 16) & 0xff))
+          : (0xff000000 | (v & 0x00ffffff));
+      }
+    }
+    return out;
+  }
+  const out8 = new Uint8Array(out.buffer);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0, si = y * stride, di = y * w * 4; x < w; x++, si += 4, di += 4) {
+      out8[di] = swap ? pixels[si + 2] : pixels[si];
+      out8[di + 1] = pixels[si + 1];
+      out8[di + 2] = swap ? pixels[si] : pixels[si + 2];
+      out8[di + 3] = 255;
+    }
+  }
+  return out;
 }
