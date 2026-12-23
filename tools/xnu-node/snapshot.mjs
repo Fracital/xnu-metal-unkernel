@@ -18,7 +18,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
 import { stampMismatch } from '../../host/snapshot.mjs';
 import * as sf from '../../host/snapfile.mjs';
 import { hfsVolume } from '../../host/kernel.mjs';
@@ -101,7 +100,7 @@ function* saving(file, state, { diskFile = null, diskMode = 'clone', stamp = {},
     else if (diskFile) {
       syncPath(diskFile);
       const d = diskName(file, id);
-      execFileSync('cp', ['-c', diskFile, d]);
+      fs.copyFileSync(diskFile, d, fs.constants.COPYFILE_FICLONE);   // (a clone where the filesystem has them, a copy where not: cp -c is macOS's only)
       syncPath(d);
       disk = { mode: 'clone', ...diskStamp(d) };
     }
@@ -159,7 +158,7 @@ export function takeSnapshot({ meta, file }, diskFile) {
   if (meta.disk?.mode === 'clone') {
     if (fs.existsSync(diskFile) && fs.realpathSync(diskFile) === fs.realpathSync(diskName(file, meta.id))) throw new Error('--disk is the snapshot\'s own disk');
     fs.rmSync(diskFile, { force: true });
-    execFileSync('cp', ['-c', diskName(file, meta.id), diskFile]);
+    fs.copyFileSync(diskName(file, meta.id), diskFile, fs.constants.COPYFILE_FICLONE);
   } else if (meta.disk) {
     fs.rmSync(file);
     syncPath(dirOf(file));

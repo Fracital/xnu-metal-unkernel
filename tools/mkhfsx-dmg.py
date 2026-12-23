@@ -615,14 +615,25 @@ def build_hfsx(src_dir, img_path, volname, size_bytes):
             if kind == 'link':
                 out.write(src)
             else:
-                with open(src, 'rb') as inf:
-                    remaining = sz
-                    while remaining > 0:
-                        chunk = inf.read(min(copy_buf_size, remaining))
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                        remaining -= len(chunk)
+                orig_mode = None
+                try:
+                    inf = open(src, 'rb')
+                except PermissionError:
+                    orig_mode = stat.S_IMODE(os.lstat(src).st_mode)
+                    os.chmod(src, orig_mode | 0o400)
+                    inf = open(src, 'rb')
+                try:
+                    with inf:
+                        remaining = sz
+                        while remaining > 0:
+                            chunk = inf.read(min(copy_buf_size, remaining))
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            remaining -= len(chunk)
+                finally:
+                    if orig_mode is not None:
+                        os.chmod(src, orig_mode)
         # Alternate Volume Header at vol_size - 1024
         out.seek(vol_size - 1024)
         out.write(vh)

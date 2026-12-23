@@ -37,7 +37,7 @@ async function run(name, lines, disk, flags) {
 try {
   for (let t = 1; t <= trials; t++) {
     const delay = [0, 1, 3, 6, 10][(t - 1) % 5], d = at(`d${t}.img`), c = at(`c${t}.img`), snap = at(`s${t}`);
-    execFileSync('cp', ['-c', img, d]);
+    fs.copyFileSync(img, d, fs.constants.COPYFILE_FICLONE);
     const start = ['mount -uw /', 'mkdir -p /tmp', ...Array.from({ length: jobs }, (_, j) => `(seq 1 ${N} | shasum > /tmp/r${j}.tmp; mv /tmp/r${j}.tmp /tmp/r${j}) &`), `sleep ${delay}`, 'echo launched'];
     const sv = await run(`save${t}`, start, d, ['--boot', '--snapshot-save', snap]);
     check(sv.code === 0 && fs.existsSync(snap) && /\[run\.mjs\] snapshot /.test(sv.out), `trial ${t} (${cpus} CPUs, ${jobs} jobs, saved ${delay} s after launching them): saved`);

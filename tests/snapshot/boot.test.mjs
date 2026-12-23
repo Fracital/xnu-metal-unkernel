@@ -28,7 +28,7 @@ process.on('SIGINT', () => process.exit(130)); process.on('SIGTERM', () => proce
 let failures = 0;
 const check = (ok, what) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}`); if (!ok) failures++; };
 const free = () => Number(execFileSync('df', ['-k', tmp], { encoding: 'utf8' }).trim().split('\n').at(-1).split(/\s+/)[3]) / 2 ** 20;
-const clone = (a, b) => { fs.rmSync(b, { force: true }); execFileSync('cp', ['-c', a, b]); };
+const clone = (a, b) => { fs.rmSync(b, { force: true }); fs.copyFileSync(a, b, fs.constants.COPYFILE_FICLONE); };
 
 // one run.mjs; input lines; what it printed (the console, '\r' removed), seconds. Async: the test's own TCP server must answer
 async function run(name, lines, disk, flags = [], env = {}, killAfter = 0) {
