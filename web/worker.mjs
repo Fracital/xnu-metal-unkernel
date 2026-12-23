@@ -28,6 +28,7 @@ import { Planes, straight } from '../host/planes.mjs';
 import { hfsRootOwn, hfsQuick } from '../host/hfs-rootown.mjs';
 import { flowsOf, resetFlows, resumeWaitMs } from '../host/snapshot.mjs';
 import * as snap from './snapshot.mjs';
+import { gpuStateLostRefusal } from './snapshot-resume.mjs';
 
 import { hotFetchBytes } from './hotloader.mjs';
 
@@ -537,10 +538,10 @@ self.onmessage = async ({ data: m }) => {
               raw.sealRevert(o.meta.disk);
             }
             const extra = o.meta?.extra ?? {};
-            if (extra.gpuStateLost) {
-              const why = 'GPU state was lost during snapshot capture';
-              print(`[snapshot] not resumed: ${why}; a normal boot instead\n`);
-              post({ type: 'resume', ok: false, why });
+            const whyLost = gpuStateLostRefusal(extra);
+            if (whyLost) {
+              print(`[snapshot] not resumed: ${whyLost}; a normal boot instead\n`);
+              post({ type: 'resume', ok: false, why: whyLost });
               o.close();
               o = null;
             }
