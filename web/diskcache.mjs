@@ -82,9 +82,31 @@ export function diskCache({ data, index }, { size, gran = 256 * 1024, capBytes =
   };
 }
 
-// FNV-1a over 16 blocks of 4 KiB spread across the source, as two 32-bit halves in one number
+// FNV-1a over 16 blocks of 4 KiB spread across the source, as two 32-bit halves in one number.
+// For chunked block bundles, hash the manifest's SHA-256 block table in RAM (0 network reads).
 export function sampleHash(src) {
   let a = 0x811c9dc5, b = 0x01000193 ^ 0x5bd1e995;
+  if (src.isChunked && Array.isArray(src.blocks)) {
+    const n = src.blocks.length;
+    const hdr = `${src.size}:${src.chunkSize}:${n}`;
+    for (let j = 0; j < hdr.length; j++) {
+      const c = hdr.charCodeAt(j);
+      a = Math.imul(a ^ c, 16777619) >>> 0;
+      b = Math.imul(b + c + j, 2246822519) >>> 0;
+    }
+    if (n > 0) {
+      for (let i = 0; i < 16; i++) {
+        const idx = Math.floor((n - 1) * i / 15);
+        const h = src.blocks[idx] || '0';
+        for (let j = 0; j < h.length; j++) {
+          const c = h.charCodeAt(j);
+          a = Math.imul(a ^ c, 16777619) >>> 0;
+          b = Math.imul(b + c + j + i, 2246822519) >>> 0;
+        }
+      }
+    }
+    return (b & 0x1fffff) * 2 ** 32 + a;
+  }
   for (let i = 0; i < 16; i++) {
     const pos = Math.max(0, Math.min(src.size - 4096, Math.floor((src.size - 4096) * i / 15)));
     const u = src.at(pos, Math.min(4096, src.size));

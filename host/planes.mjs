@@ -5,6 +5,7 @@
 // with compose() below, which is also what the tests take as the rule.
 //
 // A plane's pixels are premultiplied by their alpha (CoreAnimation's are).
+import { constrainPlaneToStudioViewport, sortPlanesStudioOrder } from './studio-layout.mjs';
 
 export const PLANE_BYTES = 80;   // struct Plane of XNUWasmDisplay.cpp
 const VISIBLE = 1, ORIGIN = 2;
@@ -67,10 +68,15 @@ function sample(p, x, y, out) {
 
 export class Planes {
   // onChange(plane, imageChanged): after each change; trace: each of them logged
-  constructor({ onChange = null, log = () => {}, trace = false } = {}) {
+  // studioLayout: when truthy (true or inset overrides), non-cursor planes (layers 2-3) are
+  // constrained to the central Studio 3D viewport so they never occlude the Studio UI chrome,
+  // and cursor planes (hot != null) always composite above non-cursor planes.
+  constructor({ onChange = null, log = () => {}, trace = false, studioLayout = null } = {}) {
     this.planes = [null, null, null, null];
     this.onChange = onChange; this.log = log; this.trace = trace;
+    this.studioLayout = studioLayout;
     this.stats = { calls: 0, images: 0, sameImages: 0, moves: 0, offs: 0 };
+    if (studioLayout) this.stats.constrained = 0;
     this.unknown = 0;
   }
   // a saved machine's planes, and a resumed one's
@@ -98,11 +104,24 @@ export class Planes {
       }
       if (!changed && was?.visible) this.stats.moves++;
     }
+    if (p.visible && this.studioLayout) {
+      const fit = constrainPlaneToStudioViewport(p, this.studioLayout);
+      p.originalDst = fit.originalDst;
+      p.safeViewport = fit.safeViewport;
+      p.constrained = fit.constrained;
+      if (fit.constrained) {
+        p.dst = fit.dst;
+        this.stats.constrained++;
+      }
+    }
     this.planes[layer] = p;
-    if (this.trace) this.log(`display: plane ${layer} ${!p.visible ? 'off' : `${changed ? 'set' : 'moved'} surface ${p.surface} seed ${p.seed} ${p.image.width}x${p.image.height} src ${p.src} dst ${p.dst} hot ${p.hot ?? '-'}`}`);
+    if (this.trace) this.log(`display: plane ${layer} ${!p.visible ? 'off' : `${changed ? 'set' : 'moved'} surface ${p.surface} seed ${p.seed} ${p.image.width}x${p.image.height} src ${p.src} dst ${p.dst}${p.constrained ? ` (clamped from ${p.originalDst})` : ''} hot ${p.hot ?? '-'}`}`);
     this.onChange?.(p, changed);
   }
-  visible() { return this.planes.filter((p) => p?.visible && p.image); }
+  visible() {
+    const vis = this.planes.filter((p) => p?.visible && p.image);
+    return this.studioLayout ? sortPlanesStudioOrder(vis) : vis;
+  }
   // the planes over a BGRA frame, in place
   compose(bgra, width, height, stride = width * 4) {
     const px = [0, 0, 0, 0];

@@ -117,16 +117,16 @@ export async function probeGpu() {
   if (!gpu) return { state: 'no-api' };
   let step = 'requestAdapter';
   try {
-    const a = await gpu.requestAdapter();
+    const a = (await gpu.requestAdapter({ powerPreference: 'high-performance' })) || (await gpu.requestAdapter());
     if (!a) return { state: 'no-adapter' };
     const info = { vendor: a.info?.vendor, architecture: a.info?.architecture };
-    if (a.info?.isFallbackAdapter ?? a.isFallbackAdapter) return { state: 'software', ...info };
+    const software = Boolean(a.info?.isFallbackAdapter ?? a.isFallbackAdapter);
     step = 'requestDevice';
     const d = await a.requestDevice();
     const lost = await Promise.race([d.lost, new Promise((r) => setTimeout(r, 50))]);   // a lost adapter gives a lost device
-    if (lost) return { state: 'lost', detail: lost.message || lost.reason || '', ...info };
+    if (lost) return { state: 'lost', detail: lost.message || lost.reason || '', software, ...info };
     d.destroy();
-    return { state: 'ok', ...info };
+    return { state: 'ok', software, ...info };
   } catch (e) { return { state: 'error', detail: `${step}: ${e?.message || e}` }; }
 }
 

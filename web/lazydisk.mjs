@@ -87,9 +87,292 @@ function udifRuns(src) {
   return { runs, sectors };
 }
 
-export function lazyDisk(source, { name = null, ro = false, persist = null, cache: cacheHandles = null, cacheCap = 8 * 2 ** 30, cacheGran = 256 * 1024, cacheMiB = 64 } = {}) {
-  const src = typeof source === 'string' ? urlSource(source) : fileSource(source);
-  const udif = udifRuns(src);
+const sleepBuf = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+const syncSleep = (ms) => {
+  if (sleepBuf && typeof Atomics?.wait === 'function') {
+    try { Atomics.wait(sleepBuf, 0, 0, ms); return; } catch {}
+  }
+  const end = performance.now() + ms;
+  while (performance.now() < end) {}
+};
+
+// Compact synchronous SHA-256 returning lowercase 64-char hex (used for manifest generation ID).
+const SHA256_K = new Uint32Array([
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+]);
+function sha256HexSync(str) {
+  const bytes = new TextEncoder().encode(str);
+  const len = bytes.length;
+  const bitLen = len * 8;
+  const paddedLen = Math.ceil((len + 9) / 64) * 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(bytes);
+  buf[len] = 0x80;
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  dv.setUint32(paddedLen - 4, bitLen >>> 0, false);
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, '0')).join('');
+}
+
+// vibeOS v1 brotli-compressed block bundle source (manifest.json + chunks/<sha256>.bin)
+function chunkedBlockSource(url) {
+  const x = new XMLHttpRequest();
+  x.open('GET', url, false);
+  try { x.setRequestHeader('Cache-Control', 'no-cache'); } catch {}
+  x.send();
+  if (x.status !== 200) throw new Error(`${url}: HTTP ${x.status}`);
+  const manifestText = x.responseText;
+  const manifestSha = sha256HexSync(manifestText);
+  const manifestGen = manifestSha.slice(0, 16);
+  const man = JSON.parse(manifestText);
+  const baseUrl = new URL('.', new URL(url, self.location?.href)).href;
+  const chunkDir = man.chunkDir || 'chunks';
+  const chunkSize = Number(man.chunkSize);
+  const size = Number(man.virtualSize);
+  const blocks = man.blocks;
+  if (!(chunkSize > 0) || !(size > 0) || !Array.isArray(blocks)) {
+    throw new Error(`${url}: invalid os-bundle manifest (chunkSize=${chunkSize}, virtualSize=${size})`);
+  }
+  const expectedBlocks = Math.ceil(size / chunkSize);
+  if (blocks.length < expectedBlocks) {
+    throw new Error(`${url}: incomplete os-bundle manifest (blocks=${blocks.length}, expected>=${expectedBlocks})`);
+  }
+  const uniqSet = new Set();
+  for (let i = 0; i < blocks.length; i++) {
+    const h = blocks[i];
+    if (h === null || h === undefined) continue;
+    if (typeof h !== 'string' || !/^[0-9a-f]{64}$/i.test(h)) {
+      throw new Error(`${url}: invalid block hash at index ${i}`);
+    }
+    uniqSet.add(h);
+  }
+  if (man.uniqueChunks !== undefined && uniqSet.size !== Number(man.uniqueChunks)) {
+    throw new Error(`${url}: manifest inconsistency (uniqueChunks=${man.uniqueChunks}, actual=${uniqSet.size})`);
+  }
+  const hotBlocks = Array.isArray(man.hotBlocks) ? man.hotBlocks : [];
+  let fetched = 0, requests = 0, ms = 0, slow = 0, longest = 0;
+  let lastBlkStats = null;
+  let wsMismatchError = null;
+  let blkBc = null;
+  try {
+    if (typeof BroadcastChannel === 'function') blkBc = new BroadcastChannel('xnu-blk-stats');
+  } catch {}
+  const chunkQuery = `?v=${encodeURIComponent(manifestGen)}`;
+  const hinted = new Set();
+  const hintFrom = (startIdx, count = 16) => {
+    if (wsWorker && !wsFailed) return;
+    if (typeof self?.postMessage !== 'function') return;
+    const urls = [];
+    for (let i = startIdx; i < blocks.length && urls.length < count; i++) {
+      const h = blocks[i];
+      if (!h || hinted.has(h)) continue;
+      hinted.add(h);
+      urls.push(`${baseUrl}${chunkDir}/${h}.bin${chunkQuery}`);
+    }
+    if (urls.length) self.postMessage({ type: 'prefetch', urls });
+  };
+  const fetchBlockXhr = (idx) => {
+    const hash = blocks[idx];
+    if (!hash) return null;
+    hinted.add(hash);
+    hintFrom(idx + 1, 8);
+    const chunkUrl = `${baseUrl}${chunkDir}/${hash}.bin${chunkQuery}`;
+    const backoffs = [100, 250, 500, 1000];
+    let lastErr = null;
+    const t0 = performance.now();
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        const rx = new XMLHttpRequest();
+        rx.open('GET', chunkUrl, false);
+        rx.responseType = 'arraybuffer';
+        rx.send();
+        if (rx.status === 200) {
+          const dt = performance.now() - t0; requests++; ms += dt; if (dt > 10) slow++; if (dt > longest) longest = dt;
+          fetched += rx.response.byteLength;
+          return new Uint8Array(rx.response);
+        }
+        lastErr = new Error(`${chunkDir}/${hash}.bin${chunkQuery}: HTTP ${rx.status}`);
+        if (rx.status !== 0 && rx.status !== 429 && rx.status !== 500 && rx.status !== 502 && rx.status !== 503 && rx.status !== 504) {
+          throw lastErr;
+        }
+      } catch (e) {
+        lastErr = e;
+        if (e && e.message && /HTTP (?!0|429|500|502|503|504)\d+/.test(e.message)) throw e;
+      }
+      if (attempt < 4) syncSleep(backoffs[attempt]);
+    }
+    const dt = performance.now() - t0; requests++; ms += dt; if (dt > 10) slow++; if (dt > longest) longest = dt;
+    throw lastErr || new Error(`${chunkDir}/${hash}.bin${chunkQuery}: failed after 5 attempts`);
+  };
+  // Optional multiplexed WebSocket block stream (os-bundle via /macos-studio/blk).
+  // Automatically falls back to synchronous XHR if unavailable or disconnected.
+  let wsWorker = null;
+  let wsCtrl = null;
+  let wsData = null;
+  let wsFailed = false;
+  let wsConsecutiveErrors = 0;
+  const canUseBlkWs =
+    typeof SharedArrayBuffer === 'function' &&
+    typeof Atomics === 'object' &&
+    typeof Atomics.wait === 'function' &&
+    typeof Worker === 'function' &&
+    /\/macos-studio\/os-bundle\/manifest\.json(?:\?|$)/.test(url);
+  if (canUseBlkWs) {
+    try {
+      const abs = new URL(url, self.location?.href);
+      const wsProto = abs.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${wsProto}//${abs.host}/macos-studio/blk`;
+      const sab = new SharedArrayBuffer(64 + chunkSize);
+      wsCtrl = new Int32Array(sab, 0, 8);
+      wsData = new Uint8Array(sab, 64, chunkSize);
+      wsWorker = new Worker(new URL('./blk-worker.mjs', import.meta.url), { type: 'module' });
+      wsWorker.onmessage = (ev) => {
+        const m = ev.data;
+        if (m?.type === 'blkMismatch') {
+          wsMismatchError = new Error(
+            `os-bundle generation mismatch at block ${m.idx}: manifest(${manifestGen}) expects ${m.expected}, server returned ${m.got}`
+          );
+          wsFailed = true;
+          try { wsWorker?.postMessage({ type: 'close' }); wsWorker?.terminate(); } catch {}
+          wsWorker = null;
+          if (typeof self?.postMessage === 'function') self.postMessage(m);
+          return;
+        }
+        if (m?.type === 'blkStats') {
+          lastBlkStats = m;
+          const payload = {
+            type: 'blkStats',
+            cachedBlocks: m.cachedBlocks,
+            totalNonZero: m.totalNonZero,
+            diskCacheHits: m.diskCacheHits,
+            rawBytes: m.rawBytes,
+            wireBytes: m.wireBytes,
+            mbps: m.mbps,
+          };
+          if (typeof self?.postMessage === 'function') {
+            self.postMessage(payload);
+          }
+          try { blkBc?.postMessage(payload); } catch {}
+        }
+      };
+      wsWorker.postMessage({
+        type: 'init',
+        wsUrl,
+        chunkSize,
+        sab,
+        cacheBytes: 2 * 1024 * 1024 * 1024,
+        manifestSha: manifestGen,
+        expectedBlocks: blocks.length,
+        blocks,
+        hotBlocks,
+      });
+    } catch {
+      wsWorker = null;
+      wsFailed = true;
+    }
+  }
+  if (!wsWorker || wsFailed) {
+    hintFrom(0, 24);
+  }
+  const fetchBlock = (idx) => {
+    const hash = blocks[idx];
+    if (!hash) return null;
+    if (wsWorker && !wsFailed) {
+      const t0 = performance.now();
+      Atomics.store(wsCtrl, 1, idx >>> 0);
+      Atomics.store(wsCtrl, 0, 1);
+      wsWorker.postMessage({ type: 'fetch' });
+      const wr = Atomics.wait(wsCtrl, 0, 1, 15000);
+      const st = Atomics.load(wsCtrl, 0);
+      const dt = performance.now() - t0;
+      if (wr !== 'timed-out' && st === 2) {
+        wsConsecutiveErrors = 0;
+        requests++; ms += dt; if (dt > 10) slow++; if (dt > longest) longest = dt;
+        const flags = Atomics.load(wsCtrl, 2);
+        const len = Atomics.load(wsCtrl, 3);
+        Atomics.store(wsCtrl, 0, 0);
+        if (flags === 2 || len === 0) return null;
+        fetched += len;
+        return wsData.slice(0, len);
+      }
+      wsConsecutiveErrors++;
+      Atomics.store(wsCtrl, 0, 0);
+      if (wsConsecutiveErrors >= 3 || wsMismatchError) {
+        // Disable WS path permanently after 3 consecutive timeouts/errors or any hash mismatch.
+        wsFailed = true;
+        try { wsWorker?.postMessage({ type: 'close' }); wsWorker?.terminate(); } catch {}
+        wsWorker = null;
+      }
+    }
+    try {
+      return fetchBlockXhr(idx);
+    } catch (e) {
+      if (wsMismatchError) throw wsMismatchError;
+      throw e;
+    }
+  };
+  return {
+    isChunked: true,
+    size,
+    chunkSize,
+    blocks,
+    manifestSha,
+    manifestGen,
+    name: man.id || 'disk',
+    fetchBlock,
+    at(pos, len) {
+      const out = new Uint8Array(len);
+      const end = pos + len;
+      let b = Math.floor(pos / chunkSize);
+      while (b * chunkSize < end && b < blocks.length) {
+        const bs = b * chunkSize;
+        const s = Math.max(pos, bs);
+        const e = Math.min(end, bs + chunkSize);
+        const data = fetchBlock(b);
+        if (data) out.set(data.subarray(s - bs, e - bs), s - pos);
+        b++;
+      }
+      return out;
+    },
+    fetched: () => Math.max(fetched, lastBlkStats?.rawBytes || 0),
+    timing: () => ({ requests, ms: Math.round(ms), over10ms: slow, longestMs: Math.round(longest) }),
+  };
+}
+
+export function lazyDisk(source, { name = null, ro = false, persist = null, cache: cacheHandles = null, cacheCap = 8 * 2 ** 30, cacheGran = 256 * 1024, cacheMiB = 256 } = {}) {
+  const isManifest = typeof source === 'string' && source.split('?')[0].endsWith('/manifest.json');
+  const src = isManifest ? chunkedBlockSource(source) : (typeof source === 'string' ? urlSource(source) : fileSource(source));
+  const udif = src.isChunked ? null : udifRuns(src);
   const size = udif ? udif.sectors * SECTOR : src.size;
   const st = { reads: 0, inflates: 0, inflatedBytes: 0, cacheHits: 0, overlayBlocks: 0, readMs: 0, readBytes: 0, writes: 0, writeMs: 0, baseReads: 0, baseMs: 0 };
 
@@ -106,6 +389,18 @@ export function lazyDisk(source, { name = null, ro = false, persist = null, cach
     for (const [k, v] of cache) { if (cacheBytes <= cacheMiB * 2 ** 20) break; cache.delete(k); cacheBytes -= v.length; }
     return d;
   };
+  const cachedBlock = (idx) => {
+    const hash = src.blocks[idx];
+    if (!hash) return null;
+    let d = cache.get(hash);
+    if (d) { cache.delete(hash); cache.set(hash, d); st.cacheHits++; return d; }
+    d = src.fetchBlock(idx);
+    if (!d) return null;
+    st.inflates++; st.inflatedBytes += d.length;
+    cache.set(hash, d); cacheBytes += d.length;
+    for (const [k, v] of cache) { if (cacheBytes <= cacheMiB * 2 ** 20) break; cache.delete(k); cacheBytes -= v.length; }
+    return d;
+  };
   // the first run that ends after sector s (binary search)
   const findRun = (s) => {
     const rs = udif.runs;
@@ -114,6 +409,19 @@ export function lazyDisk(source, { name = null, ro = false, persist = null, cach
     return lo;
   };
   function readBase(u8, pos) {
+    if (src.isChunked) {
+      u8.fill(0);
+      const end = pos + u8.length;
+      const cs = src.chunkSize;
+      for (let b = Math.floor(pos / cs); b * cs < end && b < src.blocks.length; b++) {
+        const data = cachedBlock(b);
+        if (!data) continue;
+        const bs = b * cs;
+        const s = Math.max(pos, bs), e = Math.min(end, bs + data.length);
+        u8.set(data.subarray(s - bs, e - bs), s - pos);
+      }
+      return;
+    }
     if (!udif) { u8.set(src.at(pos, u8.length)); return; }
     u8.fill(0);   // sectors no run covers read as zeros, like zero-fill runs
     const end = pos + u8.length;
@@ -188,6 +496,8 @@ export function lazyDisk(source, { name = null, ro = false, persist = null, cach
 
   const dev = {
     size, ro, name: name || src.name, udif: !!udif,
+    manifestSha: src.manifestSha ?? null,
+    manifestGen: src.manifestGen ?? null,
     read(u8, pos) {
       st.reads++;
       const t0 = performance.now();
@@ -217,6 +527,17 @@ export function lazyDisk(source, { name = null, ro = false, persist = null, cach
       return u8.length;
     },
     flush() { persist?.data.flush(); persist?.index.flush(); rc?.flush(); },
+    resetOverlay() {
+      over.clear();
+      slots = 0;
+      seals = [];
+      sealSlots = 0;
+      if (persist) {
+        try { persist.data.truncate(0); persist.data.flush(); } catch {}
+        try { persist.index.truncate(0); persist.index.flush(); } catch {}
+        try { if (persist.epoch) { persist.epoch.truncate(0); persist.epoch.flush(); } } catch {}
+      }
+    },
     // the overlay as it is now, sealed for a snapshot: { token, indexBytes, dataBytes } (the guest must stand still); null: nothing persists here
     seal() {
       if (!persist?.epoch) return null;

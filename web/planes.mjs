@@ -5,12 +5,14 @@
 // The cursor's plane (the one whose image has a hot spot) also follows the page's pointer at once: the guest hears of the same
 // moves and swaps the plane to the same place when it gets to it. Its place counts again when it agrees, or settleMs after
 // the last move (a guest that keeps the pointer elsewhere). While that plane is shown, the browser's own pointer is not.
-export function domPlanes(screen, { settleMs = 1000, now = () => performance.now() } = {}) {
+import { constrainPlaneToStudioViewport } from '../host/studio-layout.mjs';
+
+export function domPlanes(screen, { settleMs = 1000, now = () => performance.now(), studioLayout = false } = {}) {
   const box = document.createElement('div');
   box.id = 'planes';
-  box.style.cssText = 'position:absolute;overflow:hidden;pointer-events:none';
+  box.style.cssText = 'position:absolute;z-index:3;overflow:hidden;pointer-events:none';
   const els = new Map();   // layer -> { el, m (the last message), at (the image's origin on the display, as shown) }
-  const stats = { messages: 0, images: 0, moves: 0, offs: 0, predicted: 0, settled: 0 };
+  const stats = { messages: 0, images: 0, moves: 0, offs: 0, predicted: 0, settled: 0, constrained: 0 };
   let ptr = null, timer = null;
 
   const place = () => {
@@ -50,6 +52,13 @@ export function domPlanes(screen, { settleMs = 1000, now = () => performance.now
     // the Worker's message { layer, visible, src, dst, hot, display, image }
     message(m) {
       stats.messages++;
+      if (studioLayout && m.visible && !m.hot) {
+        const fit = constrainPlaneToStudioViewport(m, studioLayout);
+        if (fit.constrained) {
+          stats.constrained++;
+          m = { ...m, dst: fit.dst, originalDst: fit.originalDst, safeViewport: fit.safeViewport, constrained: true };
+        }
+      }
       let p = els.get(m.layer);
       if (!p) {
         if (!m.visible || !m.image) return;
@@ -58,7 +67,10 @@ export function domPlanes(screen, { settleMs = 1000, now = () => performance.now
         el.dataset.layer = m.layer;
         p = { el, m, at: null };
         els.set(m.layer, p);
-        for (const x of [...els.keys()].sort()) box.append(els.get(x).el);   // the lowest layer first
+        const ordered = studioLayout
+          ? [...els.values()].sort((a, b) => (a.m.hot ? 1 : 0) - (b.m.hot ? 1 : 0) || a.m.layer - b.m.layer)
+          : [...els.keys()].sort((a, b) => a - b).map((x) => els.get(x));
+        for (const item of ordered) box.append(item.el);   // non-cursor planes below cursor in Studio mode
       }
       p.m = m;
       if (m.hot || !m.visible) screen.style.cursor = m.visible ? 'none' : '';
@@ -82,6 +94,6 @@ export function domPlanes(screen, { settleMs = 1000, now = () => performance.now
       clearTimeout(timer); timer = null;
       for (const p of els.values()) if (p.m.visible && p.m.hot) cursor(p);
     },
-    state: () => [...els.values()].map((p) => ({ layer: p.m.layer, visible: p.m.visible, at: p.at, guest: p.m.visible ? origin(p.m) : null, dst: p.m.dst, hot: p.m.hot, surface: p.m.surface, seed: p.m.seed })),
+    state: () => [...els.values()].map((p) => ({ layer: p.m.layer, visible: p.m.visible, at: p.at, guest: p.m.visible ? origin(p.m) : null, dst: p.m.dst, originalDst: p.m.originalDst ?? null, constrained: Boolean(p.m.constrained), safeViewport: p.m.safeViewport ?? null, hot: p.m.hot, surface: p.m.surface, seed: p.m.seed })),
   };
 }

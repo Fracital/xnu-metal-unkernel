@@ -74,7 +74,7 @@ export function startXnu(ui) {
     const sig = signature(px, m.width, m.height);
     if (firstSig === null) firstSig = sig;
     if (sig !== firstSig) xnu.screenContent = true;
-    emit('frame', { n: xnu.frames, content: !!xnu.screenContent });
+    emit('frame', { n: xnu.frames, content: !!xnu.screenContent, width: m.width, height: m.height });
   }
   // tests: how much of the screen is not black, and how many distinct colours (sampled)
   xnu.screenStats = () => {
@@ -88,8 +88,9 @@ export function startXnu(ui) {
   let worker = null;
   let gpuScreen = null;   // ?gpu=1: #gpuscreen (boot())
   // the planes above the scanout (the cursor); xnu.planes(): where they are and how often they changed
-  const planes = domPlanes(screen);
-  xnu.planes = () => ({ ...planes.stats, planes: planes.state() });
+  const studioLayout = q.get('studioLayout') === '1' || (q.get('studioLayout') !== '0' && /\/studio(?:\/|$)/.test(location.pathname));
+  const planes = domPlanes(screen, { studioLayout });
+  xnu.planes = () => ({ ...planes.stats, studioLayout, planes: planes.state() });
 
   // keyboard ring: Int32 [0] write index, [1] read index, then the bytes
   const RING = 1 << 16;
@@ -155,6 +156,9 @@ export function startXnu(ui) {
     Atomics.store(evIdx, 0, w + 1);
     if (ringIdx) Atomics.notify(ringIdx, 0);   // wake an idle kernel (it sleeps on the keyboard ring)
   }
+  xnu.sendEvent = sendEvent;
+  xnu.displaySize = () => ({ width: screen.width, height: screen.height });
+  xnu.freecamIntercept = null;
   // tests: the records not yet taken by the guest, decoded
   xnu.pendingEvents = () => {
     if (!evRing) return [];
@@ -170,31 +174,44 @@ export function startXnu(ui) {
   // pointer position in display pixels (the canvas is scaled to the page)
   const screenPoint = (e) => {
     const r = screen.getBoundingClientRect();
-    return [Math.round((e.clientX - r.left) * screen.width / r.width), Math.round((e.clientY - r.top) * screen.height / r.height)];
+    if (!r.width || !r.height) return [0, 0];
+    const x = Math.round((e.clientX - r.left) * screen.width / r.width);
+    const y = Math.round((e.clientY - r.top) * screen.height / r.height);
+    return [Math.max(0, Math.min(screen.width - 1, x)), Math.max(0, Math.min(screen.height - 1, y))];
   };
   screen.addEventListener('keydown', (e) => {
+    if (xnu.freecamIntercept?.keydown?.(e)) { e.preventDefault(); return; }
     const usage = HID[e.code];
     if (usage === undefined) return;
     e.preventDefault();
     if (!e.repeat) sendEvent(1, modifiers(e), usage);   // the guest's HID stack repeats held keys itself
   });
   screen.addEventListener('keyup', (e) => {
+    if (xnu.freecamIntercept?.keyup?.(e)) { e.preventDefault(); return; }
     const usage = HID[e.code];
     if (usage === undefined) return;
     e.preventDefault();
     sendEvent(2, modifiers(e), usage);
   });
-  screen.addEventListener('pointermove', (e) => { const [x, y] = screenPoint(e); planes.pointer(x, y); sendEvent(3, modifiers(e), 0, x, y); });
+  screen.addEventListener('pointermove', (e) => {
+    if (xnu.freecamIntercept?.pointermove?.(e)) return;
+    const [x, y] = screenPoint(e); planes.pointer(x, y); sendEvent(3, modifiers(e), 0, x, y);
+  });
   // JS buttons 0 left, 1 middle, 2 right -> 0 left, 1 right, 2 middle (HID buttons 1, 2, 3)
   const BTN = [0, 2, 1, 3, 4];
   screen.addEventListener('pointerdown', (e) => {
+    if (xnu.freecamIntercept?.pointerdown?.(e)) { e.preventDefault(); return; }
     screen.focus({ preventScroll: true }); screen.setPointerCapture?.(e.pointerId);
     const [x, y] = screenPoint(e); planes.pointer(x, y); sendEvent(3, modifiers(e), 0, x, y); sendEvent(4, modifiers(e), BTN[e.button] ?? e.button);
     e.preventDefault();
   });
-  screen.addEventListener('pointerup', (e) => { sendEvent(5, modifiers(e), BTN[e.button] ?? e.button); e.preventDefault(); });
+  screen.addEventListener('pointerup', (e) => {
+    if (xnu.freecamIntercept?.pointerup?.(e)) { e.preventDefault(); return; }
+    sendEvent(5, modifiers(e), BTN[e.button] ?? e.button); e.preventDefault();
+  });
   screen.addEventListener('contextmenu', (e) => e.preventDefault());
   screen.addEventListener('wheel', (e) => {
+    if (xnu.freecamIntercept?.wheel?.(e)) { e.preventDefault(); return; }
     const k = e.deltaMode === 1 ? 100 : e.deltaMode === 2 ? 3000 : 100 / 16;   // lines * 100 (a line ~ 16 px)
     sendEvent(6, modifiers(e), 0, e.deltaX * k, e.deltaY * k);
     e.preventDefault();
@@ -253,8 +270,22 @@ export function startXnu(ui) {
       gpuCanvas = gpuScreen.transferControlToOffscreen();
     }
     planes.reset(); planes.attach(gpuScreen ?? screen);
+    const prefetched = new Set(), prefetchQ = [];
+    let prefetchActive = 0;
+    const drainPrefetch = () => {
+      while (prefetchActive < 16 && prefetchQ.length) {
+        const u = prefetchQ.shift();
+        prefetchActive++;
+        fetch(u).then((r) => r.arrayBuffer()).catch(() => {}).finally(() => { prefetchActive--; drainPrefetch(); });
+      }
+    };
     worker.onmessage = ({ data: m }) => {
-      if (m.type === 'out') {
+      if (m.type === 'prefetch' && Array.isArray(m.urls)) {
+        for (const u of m.urls) {
+          if (!prefetched.has(u)) { prefetched.add(u); prefetchQ.push(u); }
+        }
+        drainPrefetch();
+      } else if (m.type === 'out') {
         xnu.output += m.text;
         if (prepPending && /(?:root|I have no name!)# /.test(xnu.output)) {
           prepPending = false;
@@ -281,9 +312,9 @@ export function startXnu(ui) {
         emit('mode', { mode: m.mode, prep: m.prep });
       } else if (m.type === 'gpuFrame') {   // a frame on #gpuscreen (the Worker's WebGPU canvas)
         if (gpuScreen) gpuScreen.hidden = false;
-        if (!screen.width || screen.width !== m.width) { screen.width = m.width; screen.height = m.height; }   // #screen sizes the display
+        if (screen.width !== m.width || screen.height !== m.height) { screen.width = m.width; screen.height = m.height; }   // #screen sizes the display
         xnu.gpuFrames++;
-        emit('gpuFrame', { n: xnu.gpuFrames });
+        emit('gpuFrame', { n: xnu.gpuFrames, width: m.width, height: m.height });
       } else if (m.type === 'gpuStats') {
         for (const f of gpuWaiters.splice(0)) f(m.stats);
       } else if (m.type === 'snapshot') {   // the answer to xnu.saveMachine()
