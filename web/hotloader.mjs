@@ -52,7 +52,7 @@ function revalidateInBackground(cache, absUrl, cachedResp) {
 }
 
 function isMutableAsset(absUrl) {
-  return /\/manifest\.json(?:\?|$)|\/snapshot(?:-manifest)?\.(?:bin|json)(?:\?|$)/.test(absUrl);
+  return /\/manifest\.json(?:\?|$)|\/snapshot(?:-manifest)?\.(?:bin|json)(?:\?|$)|\/airwgsl_js\.wasm(?:\?|$)/.test(absUrl);
 }
 
 export async function hotFetchBytes(url, onProgress = null) {
