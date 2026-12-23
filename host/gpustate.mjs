@@ -92,7 +92,7 @@ function decode({ top, nodes }, blobs, formatOf) {
 }
 
 const MAP_MAX = 64 << 20;
-async function* readBack(device, jobs) {   // jobs: { t, p }, in order: yields each part's bytes (tight rows); several copies to a mapped buffer
+async function* readBack(device, jobs, ctx = null) {   // jobs: { t, p }, in order: yields each part's bytes (tight rows); several copies to a mapped buffer
   const GU = globalThis.GPUBufferUsage;
   device.pushErrorScope('validation');
   for (let i = 0; i < jobs.length;) {
@@ -101,7 +101,10 @@ async function* readBack(device, jobs) {   // jobs: { t, p }, in order: yields e
     const sb = device.createBuffer({ size, usage: GU.COPY_DST | GU.MAP_READ }), e = device.createCommandEncoder();
     for (const { t, p, at } of group) e.copyTextureToBuffer({ texture: t.gpu, mipLevel: p.level, aspect: p.aspect }, { buffer: sb, offset: at, bytesPerRow: p.row, rowsPerImage: p.rows }, [p.w, p.h, p.layers]);
     device.queue.submit([e.finish()]);
-    await sb.mapAsync(globalThis.GPUMapMode.READ);
+    try { await sb.mapAsync(globalThis.GPUMapMode.READ); } catch (e) {   // a lost device aborts every map it had (AbortError): say what happened
+      const why = ctx.lost?.();
+      const err = new Error(`reading textures back: ${why ? `the GPU was lost (${why})` : e.message}`, { cause: e }); err.gpuLost = !!why || e?.name === 'AbortError'; throw err;
+    }
     const src = new Uint8Array(sb.getMappedRange());
     for (const { p, at } of group) {
       const n = p.rows * p.layers, data = new Uint8Array(p.tight * n);
@@ -116,6 +119,8 @@ async function* readBack(device, jobs) {   // jobs: { t, p }, in order: yields e
 
 export async function saveGpu(ctx) {
   const t0 = performance.now();
+  const gone = ctx.lost?.();
+  if (gone) return { lost: gone };   // no device to read the textures from: the caller decides what a snapshot without them is (kernel.captureGpu)
   if (ctx.busy()) return { refused: 'GPU work is under way' };
   for (const st of ctx.arenas.values()) if (st.later.length || st.aside) return { refused: `${st.who}: batches wait` };
   const formats = ctx.formats();
@@ -133,7 +138,7 @@ export async function saveGpu(ctx) {
     for (const p of parts(o)) { jobs.push({ t: o, p }); d.parts.push({ aspect: p.aspect, level: p.level, w: p.w, h: p.h, layers: p.layers, rows: p.rows, tight: p.tight, d: g.blobs.length + jobs.length - 1 }); }
   }
   if (lost.length) return { refused: `${lost.length} textures cannot be read back: ${lost.slice(0, 4).join(', ')}` };
-  return { json: JSON.stringify({ graph: g.json, graphBlobs: g.blobs.length, textures, facts: ctx.facts }), blobs: g.blobs, textures: () => readBack(ctx.device, jobs),
+  return { json: JSON.stringify({ graph: g.json, graphBlobs: g.blobs.length, textures, facts: ctx.facts }), blobs: g.blobs, textures: () => readBack(ctx.device, jobs, ctx),
     textureBytes: jobs.reduce((a, { p }) => a + p.tight * p.rows * p.layers, 0), textureCount: textures.length, ms: performance.now() - t0 };
 }
 

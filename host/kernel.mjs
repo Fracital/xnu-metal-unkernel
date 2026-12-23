@@ -536,6 +536,8 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
   async function captureGpu(to) {
     await gpu.idle();
     const saved = await gpu.save();
+    // the device is gone (and no fresh one has come): the machine is saved without the GPU's textures, and says so (gpuLost), never as if it had them
+    if (saved.lost) return { ...capture(to, true), gpu: null, gpuLost: saved.lost };
     return saved.refused ? saved : { ...capture(to, true), gpu: saved };
   }
   // unstarted: the machine was just restored and has not run (tests: it is frozen again and compared); several CPUs need not be stopped then

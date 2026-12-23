@@ -74,6 +74,14 @@ function depthStencilState({ format, ds, use = { depth: true, stencil: true } })
   return { format, depthWriteEnabled: hasDepth && !!ds?.write, depthCompare: hasDepth ? ds?.compare ?? 'always' : 'always',
     ...(hasStencil && m ? { stencilFront: face(ds.front), stencilBack: face(ds.back), stencilReadMask: m.rmask, stencilWriteMask: m.wmask } : {}) };
 }
+// whether a draw's depth-stencil state can write depth or change stencil: a fragment function with early fragment tests that
+// discards is only exact in WebGPU (tests after the function) when it cannot (the translator's `depth_stencil_writes`)
+export function depthStencilWrites(depth) {
+  if (!depth) return false;
+  const { format, ds } = depth, hasDepth = format !== 'stencil8', hasStencil = format.includes('stencil');
+  if (hasDepth && ds?.write) return true;
+  return hasStencil && [ds?.front, ds?.back].some((f) => f && f.wmask !== 0 && (f.failOp !== 'keep' || f.depthFailOp !== 'keep' || f.passOp !== 'keep'));
+}
 // the fixed-function state beyond the shaders (targets, blending, depth, topology, cull)
 export function renderState(colors, { fmts = [], prim, samples, cull, front, depth, features = new Set(), index = null }) {   // index: an indexed strip's format
   const targets = colors.map((col, i) => {
@@ -117,7 +125,7 @@ export const translationKey = (awHash, reqBytes, blob) => `${awHash}-${hash64(re
 // across runs (Node: a directory, nodeShaderCache; the page: IndexedDB loaded up front, web/worker.mjs)
 export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, env = {}, onFrame = null, canvas = null, onPresent = null,
   onPixels = null, pixelsMs = 1000, cache = null }) {
-  const adapter = await gpu.requestAdapter();
+  let adapter = (await gpu.requestAdapter({ powerPreference: 'high-performance' })) || (await gpu.requestAdapter());
   if (!adapter) throw new Error('no WebGPU adapter');
   const want = ['shader-f16', 'dual-source-blending', 'subgroups', ...FORMAT_FEATURES];
   const without = new Set((env.XNU_GPU_WITHOUT ?? '').split(','));   // tests: a host without some features
@@ -128,13 +136,49 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
   // the adapter's own limits (Metal's are higher than WebGPU's defaults: color bytes per sample, bindings, buffer sizes)
   const requiredLimits = {};
   for (const k in adapter.limits) if (typeof adapter.limits[k] === 'number') requiredLimits[k] = adapter.limits[k];
-  const device = await adapter.requestDevice({ requiredFeatures, requiredLimits });
+  let device = await adapter.requestDevice({ requiredFeatures, requiredLimits });
+  let deviceLost = null;
+  let deviceEpoch = 0;
+  let recoveryPromise = null;
+  let gpuUnavailable = false;
+  const MAX_RECOVERY = Math.max(0, Number(env.XNU_GPU_MAX_RECOVERY ?? 3));
+  // After MAX_RECOVERY back-to-back losses, up to MAX_FRESH more fresh-device rounds (each after FRESH_DELAY_MS, so a driver that is
+  // resetting its context can settle). A device that then lives STABLE_MS refunds the whole budget: a long run is not killed by the
+  // sum of its losses, only by a device that cannot stay up. XNU_GPU_MAX_RECOVERY=0 turns recovery off, fresh rounds included.
+  const MAX_FRESH = MAX_RECOVERY ? Math.max(0, Number(env.XNU_GPU_MAX_FRESH ?? 3)) : 0;
+  const FRESH_DELAY_MS = Math.max(0, Number(env.XNU_GPU_FRESH_DELAY_MS ?? 2000));
+  const STABLE_MS = Math.max(0, Number(env.XNU_GPU_STABLE_MS ?? 120000));
+  const RECOVERY_TOTAL = MAX_RECOVERY + MAX_FRESH;
+  let recoverTries = 0, recoveredAt = 0, retryTimer = null;
+  const formatErr = (e) => {
+    if (!e) return 'unknown error';
+    const name = e.name && e.name !== 'Error' ? e.name : '';
+    const msg = e.message || '';
+    const head = name && msg ? `${name}: ${msg}` : name || msg || String(e);
+    return deviceLost ? `${head} [device lost: ${deviceLost.reason}${deviceLost.message ? ': ' + deviceLost.message : ''}]` : head;
+  };
   const wgslFeatures = [...(gpu.wgslLanguageFeatures ?? [])].sort(), deviceLimits = requiredLimits;
   const facts = hostFacts({ features: [...device.features], wgsl_language_features: wgslFeatures, limits: deviceLimits });
-  const queue = device.queue, features = new Set(device.features);
+  let queue = device.queue, features = new Set(device.features);
   const formatMap = new Map(), formatOf = (v) => { let f = formatMap.get(v); if (!f) formatMap.set(v, f = resolveFormat(v, features)); return f; };
   const trace = !!env.XNU_GPU_TRACE;
-  device.addEventListener?.('uncapturederror', (e) => log(`[gpu] WebGPU error: ${e.error?.message}`));
+  const attachDeviceHandlers = (dev) => {
+    dev.addEventListener?.('uncapturederror', (e) => log(`[gpu] WebGPU error: ${e.error?.message}`));
+    dev.lost?.then((info) => {
+      if (dev !== device) return;
+      const reason = info?.reason ?? 'unknown', message = info?.message ?? '';
+      deviceLost = { reason, message };
+      deviceEpoch++;
+      if (recoveredAt && performance.now() - recoveredAt >= STABLE_MS) recoverTries = 0;   // it was up long enough: a new budget
+      stats.deviceLost = true;
+      stats.deviceLosses++;
+      log(`[gpu] WebGPU device lost (${reason}): ${message || '(no message)'}`);
+      if (reason !== 'destroyed') {
+        void recoverDevice(`device lost: ${reason}`);
+      }
+    });
+  };
+  attachDeviceHandlers(device);
   const info = adapter.info ?? {};
   log(`[gpu] host GPU: ${info.vendor ?? '?'} ${info.architecture ?? ''} ${info.description ?? ''} (features ${requiredFeatures.join(' ')})`);
   const GU = globalThis.GPUBufferUsage, TU = globalThis.GPUTextureUsage, MM = globalThis.GPUMapMode;
@@ -217,6 +261,8 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
   let mirrorSeq = 0;  // order of whole-texture copies back into surfaces (scanoutTexture)
   const keepScanout = !!env.XNU_GPU_SCANOUT_READBACK;
   stats.presents = 0; stats.presentMs = 0; stats.scanoutSkips = 0; stats.partialWriteBacks = 0; stats.compared = 0; stats.upBuffer = 0; stats.upRuns = 0; stats.upTransient = 0; stats.upTexture = 0; stats.upLibrary = 0; stats.upSkipped = 0; stats.asides = 0; stats.cpuUploads = 0; stats.cpuReadbacks = 0; stats.cpuMerges = 0; stats.syncs = 0; stats.hazardSplits = 0; stats.mipmaps = 0; stats.filterCopies = 0; stats.memoryRefused = 0; stats.castCopies = 0; stats.unbound = 0;
+  stats.abortErrors = 0; stats.batchFailures = 0; stats.readbackFailures = 0; stats.maxBatchMs = 0; stats.deviceLost = false;
+  stats.deviceLosses = 0; stats.deviceRecoveries = 0; stats.deviceRecoveryFailures = 0; stats.gpuUnavailable = false;
   let ctx = null;
   if (canvas) {
     ctx = canvas.getContext('webgpu');
@@ -519,7 +565,12 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
     return go();
   }
   const asides = new Set();   // promises of batches aside
-  const failed = (e) => { cur = null; log(`[gpu] batch failed: ${e.stack ?? e}`); };
+  const failed = (e) => {
+    cur = null;
+    stats.batchFailures++;
+    if (e?.name === 'AbortError') stats.abortErrors++;
+    log(`[gpu] batch failed: ${formatErr(e)}${e?.stack && e?.message ? `\n${e.stack}` : e?.stack ? ` (${e.stack.split('\n').slice(1, 3).map((s) => s.trim()).join(' <- ')})` : ''}`);
+  };
   function aside(st, steps, until) {
     st.aside = true; stats.asides++;
     const later = until.then(() => {
@@ -536,10 +587,21 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
   }
   function* batchSteps(st, h, len, arena, seq) {
     const t0 = performance.now();
+    let syncMs = 0, parkMs = 0, mapMs = 0, workDoneMs = 0;
+    const translate0 = stats.translateMs;
     if (trace) log(`[gpu] batch ${seq}: ${len} bytes at 0x${h.toString(16)}`);
     const O = st.objects;
     if (st.dead || !owned(st, arena, 512)) { if (!st.dead && !st.unowned) { st.unowned = true; log(`[gpu] arena 0x${arena.toString(16)}: the kernel did not say it is an arena (an older kernel): its work is not run`); } return; }
     if (dv().getUint32(arena, true) !== MAGIC || !owned(st, h, len)) return;   // the process closed its arena
+    const batchEpoch = deviceEpoch;
+    const batchDevice = device;
+    const isStaleBatch = () => gpuUnavailable || deviceLost || deviceEpoch !== batchEpoch;
+    if (isStaleBatch()) {
+      if (gpuUnavailable || (deviceLost && !recoveryPromise)) {
+        if (owned(st, arena, 512) && dv().getUint32(arena, true) === MAGIC) dv().setBigUint64(arena + 16, seq, true);
+      }
+      return;
+    }
     if (captured(st) && captures < 2000 && capturedBytes < 256 << 20) {   // (with the buffers' contents: up to 1 MiB each, 256 MiB in all)
       captures++;
       const work = u8().slice(h, h + len), bufs = [...st.objects].filter(([, o]) => o.kind === 'buffer' && !o.refused && o.size <= 1 << 20 && owned(st, o.h, o.size)).map(([id, o]) => ({ id, size: o.size, data: base64(u8().slice(o.h, o.h + o.size)) }));
@@ -643,11 +705,22 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
     device.pushErrorScope('validation');
     // (scopes are a stack of the device's: none of this batch's is open while others run)
     const mine = cur;
+    let errorScopeOpen = true;
     const reportErrors = () => {
+      if (!errorScopeOpen) return;
+      errorScopeOpen = false;
+      if (batchEpoch !== deviceEpoch) return;
       const touched = [...seen.keys()];
-      device.popErrorScope().then((e) => { if (e) { for (const b of touched) b.suspect = true; for (const t of [...shadows]) dropShadow(t); st.n.droppedBatches++; dropped(st, 'webgpu', e.message, () => ({ seq: Number(seq), work: 'batch', batch: base64(cmds.subarray(0, 1 << 18)) })); tell(st, 'problems', `WebGPU error: ${e.message.split('\n')[0].slice(0, 220)}`); } }, () => {});
+      batchDevice.popErrorScope().then((e) => { if (e) { for (const b of touched) b.suspect = true; for (const t of [...shadows]) dropShadow(t); st.n.droppedBatches++; dropped(st, 'webgpu', e.message, () => ({ seq: Number(seq), work: 'batch', batch: base64(cmds.subarray(0, 1 << 18)) })); tell(st, 'problems', `WebGPU error: ${e.message.split('\n')[0].slice(0, 220)}`); } }, () => {});
     };
-    function* wait(p) { reportErrors(); cur = null; yield { park: waitFor(p) }; device.pushErrorScope('validation'); cur = mine; }
+    function* wait(p) {
+      reportErrors(); cur = null;
+      const tp = performance.now();
+      yield { park: waitFor(p) };
+      parkMs += performance.now() - tp;
+      if (isStaleBatch()) return;
+      batchDevice.pushErrorScope('validation'); errorScopeOpen = true; cur = mine;
+    }
 
     // ---- memory: what the GPU wrote in this batch goes back to guest memory, at the batch's end or earlier, when something
     // that shares the memory is used next (a linear texture and its buffer, two buffers over the same bytes, a blit's
@@ -661,8 +734,23 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
       collect();
       flush();
       const run = maps.splice(0);
-      yield (async () => { for (const f of run) await f(); })();
+      const ts = performance.now();
+      yield (async () => {
+        try {
+          for (const f of run) {
+            try { await f(); } catch (e) {
+              stats.batchFailures++;
+              if (e?.name === 'AbortError') stats.abortErrors++;
+              const msg = `sync readback failed: ${formatErr(e)}`;
+              fail(st, arena, msg);
+            }
+          }
+        } finally {
+          syncMs += performance.now() - ts;
+        }
+      })();
       uploaded.clear(); seen.clear(); written.clear(); backedWritten.clear(); pendingMem.length = 0;
+      if (isStaleBatch()) return;
       if (inPass) resume();
     }
     const range = (x) => (x.kind === 'buffer' ? [x.h, x.size4] : x.backing ? [x.backing.h, x.backing.bpr * x.h] : null);
@@ -812,7 +900,7 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
       if (x.in === st.batch && x.owner === cur) return x;
       const n = align(x.size4, 256);
       let c = chunks.at(-1);
-      if (!c || c.used + n > c.size) { const size = Math.max(CHUNK, n); c = size === CHUNK && transientPool.pop() || { size, data: new Uint8Array(size), gpu: device.createBuffer({ size, usage: GU.STORAGE | GU.UNIFORM | GU.COPY_DST }) }; c.used = c.sent = 0; chunks.push(c); }
+      if (!c || c.used + n > c.size) { const size = Math.max(CHUNK, n); c = size === CHUNK && transientPool.pop() || { size, epoch: batchEpoch, data: new Uint8Array(size), gpu: device.createBuffer({ size, usage: GU.STORAGE | GU.UNIFORM | GU.COPY_DST }) }; c.epoch = batchEpoch; c.used = c.sent = 0; chunks.push(c); }
       c.data.fill(0, c.used, c.used + n); c.data.set(x.data, c.used);
       x.gpu = c.gpu; x.at = c.used; x.in = st.batch; x.owner = cur; c.used += n; stats.upTransient += n;
       return x;
@@ -828,21 +916,28 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
         if (b.kind !== 'buffer' || hi <= lo) continue;
         const batchNo = st.batch, n = hi - lo, sb = device.createBuffer({ size: n, usage: GU.COPY_DST | GU.MAP_READ });
         E().copyBufferToBuffer(b.gpu, lo, sb, 0, n);
-        readbacks++; maps.push(async () => { await sb.mapAsync(MM.READ);
-          // only the words the GPU changed: the CPU may have written others since. The shadow is then the GPU's again
-          const now = new Uint8Array(sb.getMappedRange()), was = (b.shadow ??= new Uint8Array(b.size4)), parts = [], end = Math.min(hi, b.size) - lo;
-          if (b.freed !== undefined && b.freed < batchNo) { stats.memoryRefused++; dropped(st, 'memory', `${b.what} released before the batch that writes it: not written`); }
-          else {
-            const w = new Uint32Array(now.buffer, now.byteOffset, n >> 2), o = new Uint32Array(was.buffer, lo, n >> 2);
-            for (let k = 0; k < w.length;) {
-              if (w[k] === o[k]) { k++; continue; }
-              const a = k; while (k < w.length && w[k] !== o[k]) k++;
-              if (a * 4 < end) parts.push([b.h + lo + a * 4, now.subarray(a * 4, Math.min(k * 4, end))]);
+        readbacks++; maps.push(async () => {
+          try {
+            await sb.mapAsync(MM.READ);
+            // only the words the GPU changed: the CPU may have written others since. The shadow is then the GPU's again
+            const now = new Uint8Array(sb.getMappedRange()), was = (b.shadow ??= new Uint8Array(b.size4)), parts = [], end = Math.min(hi, b.size) - lo;
+            if (b.freed !== undefined && b.freed < batchNo) { stats.memoryRefused++; dropped(st, 'memory', `${b.what} released before the batch that writes it: not written`); }
+            else {
+              const w = new Uint32Array(now.buffer, now.byteOffset, n >> 2), o = new Uint32Array(was.buffer, lo, n >> 2);
+              for (let k = 0; k < w.length;) {
+                if (w[k] === o[k]) { k++; continue; }
+                const a = k; while (k < w.length && w[k] !== o[k]) k++;
+                if (a * 4 < end) parts.push([b.h + lo + a * 4, now.subarray(a * 4, Math.min(k * 4, end))]);
+              }
+              writeParts(st, parts, b.what);
             }
-            writeParts(st, parts, b.what);
+            was.set(now, lo);
+            stats.downBytes += n;
+          } finally {
+            try { if (sb.mapState === 'mapped') sb.unmap(); } catch {}
+            sb.destroy();
           }
-          was.set(now, lo);
-          stats.downBytes += n; sb.unmap(); sb.destroy(); });
+        });
       }
       for (const t of backedWritten) {
         if (t.scanout && !keepScanout) { t.gpuNewer = true; continue; }   // the display shows it from the GPU
@@ -861,18 +956,23 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
       need(st, to, span, `${t.what} into memory`);
       pendingMem.push([to, span]);
       readbacks++; maps.push(async () => {
-        await sb.mapAsync(MM.READ);
-        const src = new Uint8Array(sb.getMappedRange()), parts = [];
-        for (let k = 0; k < d; k++) for (let y2 = 0; y2 < rows; y2++) {
-          let line = src.subarray((k * rows + y2) * row, (k * rows + y2) * row + cols * F.hostBytes);
-          if (F.down) line = F.down(line.slice());
-          if (held) changedRuns(t, held, y2, line, to + y2 * bpr, F.bytes, parts); else parts.push([to + k * image + y2 * bpr, line]);
+        try {
+          await sb.mapAsync(MM.READ);
+          const src = new Uint8Array(sb.getMappedRange()), parts = [];
+          for (let k = 0; k < d; k++) for (let y2 = 0; y2 < rows; y2++) {
+            let line = src.subarray((k * rows + y2) * row, (k * rows + y2) * row + cols * F.hostBytes);
+            if (F.down) line = F.down(line.slice());
+            if (held) changedRuns(t, held, y2, line, to + y2 * bpr, F.bytes, parts); else parts.push([to + k * image + y2 * bpr, line]);
+          }
+          writeParts(st, parts, `${t.what} into memory`);
+          stats.downBytes += cols * F.bytes * rows * d;
+          if (held) { if (held.newer) { held.newer = false; if (t.mirror?.h === to) t.memNewer = true; } stats.partialWriteBacks++; }
+          if (captured(st)) captureCopy(st, `read ${held ? 'of what changed ' : ''}from`, t, to, w, hh, bpr);
+        } finally {
+          try { if (sb.mapState === 'mapped') sb.unmap(); } catch {}
+          sb.destroy();
+          then?.();
         }
-        writeParts(st, parts, `${t.what} into memory`);
-        stats.downBytes += cols * F.bytes * rows * d;
-        if (held) { if (held.newer) { held.newer = false; if (t.mirror?.h === to) t.memNewer = true; } stats.partialWriteBacks++; }
-        if (captured(st)) captureCopy(st, `read ${held ? 'of what changed ' : ''}from`, t, to, w, hh, bpr);
-        sb.unmap(); sb.destroy(); then?.();
       });
     };
     // a surface's texture goes back whole after each command buffer (XnuCpuMetal), though the work wrote a part: another texture of the surface, or
@@ -938,7 +1038,20 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
       }
     };
 
+    const abortStaleBatch = () => {
+      pass = null; passKind = null; enc = null;
+      for (const f of post) { try { f(); } catch {} }
+      for (const b of destroyLater) { try { b.destroy(); } catch {} }
+      for (const c of chunks) { try { c.gpu.destroy(); } catch {} }
+      chunks.length = 0;
+      cur = null;
+      errorScopeOpen = false;
+      fail(st, arena, `batch ${seq} aborted: WebGPU device lost or recovered`);
+      if (owned(st, arena, 512) && dv().getUint32(arena, true) === MAGIC) dv().setBigUint64(arena + 16, seq, true);
+    };
+
     while (p + 8 <= len) {
+      if (isStaleBatch()) { abortStaleBatch(); return null; }
       const op = c.getUint32(p, true); clen = c.getUint32(p + 4, true);
       if (clen < 8 || p + clen > len) { fail(st, arena, `bad command at ${p} (op ${op}, len ${clen})`); break; }
       let q = p + 8;
@@ -986,9 +1099,10 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
           if (bh && !owned(st, bh, bpr * (Math.ceil(hh / F.block[1]) - 1) + Math.ceil(w / F.block[0]) * F.bytes)) { stats.memoryRefused++; no('memory', `its memory 0x${bh.toString(16)} is not in the arena or a live surface`); }
           const viewFormats = sibling(F.webgpu) ? [sibling(F.webgpu)] : [];
           const o = keep(id, { kind: 'texture', what, type, mtlFormat: fmt, F, format: F.webgpu, bpp: F.hostBytes, depth: F.depth, w, h: hh, d, gw: w, gh: hh, gd, mips, samples, layers, usage, refs: 1, ver: 0, viewFormats, storage: !!(usage & 2),
+            gpuSize: [align(w, F.block[0]), align(hh, F.block[1]), gd], gpuUsage: tu,
             backing: bh ? { h: bh, bpr } : null });
           device.pushErrorScope('validation');
-          o.gpu = device.createTexture({ size: [align(w, F.block[0]), align(hh, F.block[1]), gd], format: F.webgpu, mipLevelCount: mips, sampleCount: samples, dimension: type === 7 ? '3d' : '2d', usage: tu, viewFormats });
+          o.gpu = device.createTexture({ size: o.gpuSize, format: F.webgpu, mipLevelCount: mips, sampleCount: samples, dimension: type === 7 ? '3d' : '2d', usage: tu, viewFormats });
           const checked = device.popErrorScope().then((e) => { if (e) { o.refused = { kind: 'webgpu', reason: e.message.split('\n')[0] }; tell(st, 'problems', `texture ${id} (${what}): ${o.refused.reason.slice(0, 200)}`); dropped(st, 'webgpu', o.refused.reason); } }, () => {});
           if (samples > 1) yield checked;   // a format WebGPU does not multisample: known before something uses it (an invalid texture takes its whole command buffer with it)
           break;
@@ -1004,8 +1118,9 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
             const l0 = v.level0, s0 = v.slice0, w = Math.max(1, base.gw >> l0), hh = Math.max(1, base.gh >> l0);
             let tu = TU.TEXTURE_BINDING | TU.COPY_SRC | TU.COPY_DST; if (F.render) tu |= TU.RENDER_ATTACHMENT; if (base.storage && F.store) tu |= TU.STORAGE_BINDING;
             const o = keep(id, { kind: 'texture', what, type, mtlFormat: fmt, F, format: F.webgpu, bpp: F.hostBytes, depth: false, w, h: hh, d: 1, gw: w, gh: hh, gd: slices, mips: levels, samples: 1, layers: slices, refs: 1, ver: 0, viewFormats: [], backing: null,
+              gpuSize: [w, hh, slices], gpuUsage: tu,
               castOf: { base, level0: l0, slice0: s0, seen: -1, dirty: false } });
-            o.gpu = device.createTexture({ size: [w, hh, slices], format: F.webgpu, mipLevelCount: levels, usage: tu });
+            o.gpu = device.createTexture({ size: o.gpuSize, format: F.webgpu, mipLevelCount: levels, usage: tu });
             base.refs++; (base.casts ??= new Set()).add(o);
             break;
           }
@@ -1383,14 +1498,17 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
         const draw = op === OP.DRAW || op === OP.DRAW_INDEXED, disp = op === OP.DISPATCH_THREADS || op === OP.DISPATCH_GROUPS;
         if (draw) st.n.droppedDraws++; else if (disp) st.n.droppedDispatches++;
         const kind = e instanceof Drop ? e.kind : /^shader: /.test(e.message) ? 'shader' : /^pipeline: /.test(e.message) ? 'pipeline' : 'command';
+        if (draw && /\[compiler:early-fragment-tests\]/.test(e.message)) log(`[gpu] early-tests draw refused: depthStencilWrites=${depthStencilWrites(rs?.depth ? { format: rs.depth.format, ds: rs.ds } : null)} (false: this draw's state allows the translation)`);
         dropped(st, kind, `op ${op}: ${e.message}`, () => ({ op, at: p, seq: Number(seq), work: draw ? 'draw' : disp ? 'dispatch' : 'command',
           pipeline: rs?.pipeline?.what ?? cs?.pipeline?.what, batch: base64(cmds.subarray(0, 1 << 18)) }));
         fail(st, arena, `op ${op}: ${e.message}`);
         if (rs && !rs.dead && !pass && passKind === null && rs.desc) resume();   // a split that failed half way
         if (trace) log(String(e.stack));
       }
+      if (isStaleBatch()) { abortStaleBatch(); return null; }
       p += clen;
     }
+    if (isStaleBatch()) { abortStaleBatch(); return null; }
     endPass();
     stats.commands += n;
 
@@ -1403,12 +1521,16 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
     st.n.batches++; st.n.commands += n;
     const finish = () => {
       for (const b of destroyLater) b.destroy();
-      for (const c of chunks) if (c.size === CHUNK && transientPool.length < 8) transientPool.push(c); else c.gpu.destroy();   // (the queue has taken what it reads: a write to it later comes after)
+      for (const c of chunks) if (c.epoch === deviceEpoch && !gpuUnavailable && !deviceLost && c.size === CHUNK && transientPool.length < 8) transientPool.push(c); else c.gpu.destroy();   // (the queue has taken what it reads: a write to it later comes after)
       cur = null;
       if (owned(st, arena, 512) && dv().getUint32(arena, true) === MAGIC) dv().setBigUint64(arena + 16, seq, true);   // done_seq
       stats.batches++;
-      stats.ms += performance.now() - t0;
-      if (trace) log(`[gpu] batch ${seq}: ${n} commands, ${(performance.now() - t0).toFixed(2)} ms`);
+      const dur = performance.now() - t0;
+      const trMs = stats.translateMs - translate0;
+      stats.ms += dur;
+      if (dur > stats.maxBatchMs) stats.maxBatchMs = dur;
+      if (dur > 1000) log(`[gpu] slow batch ${seq} (${st.who}): ${dur.toFixed(1)} ms (${n} cmds, ${readbacks} readbacks; workDone=${workDoneMs.toFixed(1)} map=${mapMs.toFixed(1)} sync=${syncMs.toFixed(1)} park=${parkMs.toFixed(1)} translate=${trMs.toFixed(1)})`);
+      if (trace) log(`[gpu] batch ${seq}: ${n} commands, ${dur.toFixed(2)} ms`);
     };
     // nothing to read back: what the guest can observe next (a readback, a later batch) is ordered after this
     // work on the queue anyway, so the batch is complete for the guest once submitted
@@ -1416,11 +1538,32 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
     stats.readbackBatches++;
     return (async () => {
       const tw = performance.now();
-      for (const f of maps) await f();
-      for (const f of post) f();
-      await queue.onSubmittedWorkDone();
-      stats.waitMs += performance.now() - tw;
-      finish();
+      try {
+        const tm = performance.now();
+        for (const f of maps) {
+          try { await f(); } catch (e) {
+            stats.batchFailures++;
+            if (e?.name === 'AbortError') stats.abortErrors++;
+            const msg = `readback failed: ${formatErr(e)}`;
+            fail(st, arena, msg);
+          }
+        }
+        mapMs += performance.now() - tm;
+        for (const f of post) f();
+        const tq = performance.now();
+        try {
+          await queue.onSubmittedWorkDone();
+        } catch (e) {
+          stats.batchFailures++;
+          if (e?.name === 'AbortError') stats.abortErrors++;
+          fail(st, arena, `onSubmittedWorkDone failed: ${formatErr(e)}`);
+        } finally {
+          workDoneMs += performance.now() - tq;
+        }
+      } finally {
+        stats.waitMs += performance.now() - tw;
+        finish();
+      }
     })();
   }
 
@@ -1612,7 +1755,7 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
     const { blob, mods } = moduleBlob(P.fs ? [P.vs, P.fs] : [P.vs], P.linked);
     const c = compile({ kind: 'render', modules: mods, bindings: binds, colors: P.colors, depth_format: P.depthFormat,
       stencil_format: P.stencilFormat, sample_count: P.samples, topology_class: TOPOLOGY_CLASS[prim] ?? 3, primitive_type: prim,
-      vertex_descriptor: P.vd }, blob);
+      vertex_descriptor: P.vd, depth_stencil_writes: depthStencilWrites(rs.depth ? { format: rs.depth.format, ds: rs.ds } : null) }, blob);
     v = { ...c, state: startPipeline(c, renderState(P.colors, { features, fmts, prim, samples: P.samples, cull: rs.cull, front: rs.front, index,
       depth: rs.depth ? { format: rs.depth.format, ds: rs.ds } : null })) };
     P.variants.set(key, v);
@@ -1712,8 +1855,9 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
   const regionLog = +env.XNU_GPU_REGION || 0;
   const detect = !!env.XNU_GPU_DETECT; let lastUp = null;
   function syncFromMemory(t) {
+    if (gpuUnavailable || deviceLost || recoveryPromise) return;
     t.memNewer = false; t.gpuNewer = false; t.drawn = true; t.ver++;
-    if (t.held?.h === t.mirror?.h) t.held.data.set(u8().subarray(t.held.h, t.held.h + t.held.data.length));
+    if (t.held && t.mirror && t.held.h === t.mirror.h) t.held.data.set(u8().subarray(t.held.h, t.held.h + t.held.data.length));
     const m = t.mirror ?? t.backing;
     const rowBytes = Math.ceil(t.w / t.F.block[0]) * t.F.bytes;
     if (!surfaceHas(m.h, m.bpr * (t.h - 1) + rowBytes)) return;
@@ -1728,20 +1872,51 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
     }
     stats.cpuUploads++;
   }
+  let surfaceLostLogged = false;
+  const lostReason = () => (deviceLost ? `${deviceLost.reason}${deviceLost.message ? ': ' + deviceLost.message : ''}` : recoveryPromise ? 'recovering' : 'unavailable');
   // the GPU's copy of t into a staging buffer, on the queue after the batches still waiting; then f(src, row)
   function readTexture(t, f) {
+    if (gpuUnavailable || deviceLost || recoveryPromise) {
+      if (!surfaceLostLogged) {
+        surfaceLostLogged = true;
+        log(`[gpu] surface read-back stopped: device lost (${lostReason()})`);
+      }
+      return;
+    }
     surfacePending++; inflight++;
     chain = chain.then(async () => {
+      if (gpuUnavailable || deviceLost || recoveryPromise) {
+        if (!surfaceLostLogged) {
+          surfaceLostLogged = true;
+          log(`[gpu] surface read-back stopped: device lost (${lostReason()})`);
+        }
+        return;
+      }
       const row = align(t.w * t.bpp, 256);
       const sb = device.createBuffer({ size: row * t.h, usage: GU.COPY_DST | GU.MAP_READ });
-      const e = device.createCommandEncoder();
-      e.copyTextureToBuffer({ texture: t.gpu }, { buffer: sb, bytesPerRow: row, rowsPerImage: t.h }, [t.w, t.h, 1]);
-      queue.submit([e.finish()]);
-      await sb.mapAsync(MM.READ);
-      f(new Uint8Array(sb.getMappedRange()), row);
-      sb.unmap(); sb.destroy();
-      stats.downBytes += t.w * t.bpp * t.h;
-    }).catch((err) => log(`[gpu] surface read-back: ${err.message}`)).finally(() => { surfacePending--; inflight--; });
+      try {
+        const e = device.createCommandEncoder();
+        e.copyTextureToBuffer({ texture: t.gpu }, { buffer: sb, bytesPerRow: row, rowsPerImage: t.h }, [t.w, t.h, 1]);
+        queue.submit([e.finish()]);
+        await sb.mapAsync(MM.READ);
+        f(new Uint8Array(sb.getMappedRange()), row);
+        stats.downBytes += t.w * t.bpp * t.h;
+      } finally {
+        try { if (sb.mapState === 'mapped') sb.unmap(); } catch {}
+        sb.destroy();
+      }
+    }).catch((err) => {
+      stats.readbackFailures++;
+      if (err?.name === 'AbortError') stats.abortErrors++;
+      if (gpuUnavailable || deviceLost) {
+        if (!surfaceLostLogged) {
+          surfaceLostLogged = true;
+          log(`[gpu] surface read-back stopped: ${formatErr(err)}`);
+        }
+      } else {
+        log(`[gpu] surface read-back: ${formatErr(err)}`);
+      }
+    }).finally(() => { surfacePending--; inflight--; });
   }
   let surfacePending = 0;
   // IOSurface lock/unlock (XNUWasmIOSurface.cpp): 0 read lock, 3 write lock, 1 write unlock, 2 still busy?
@@ -1845,11 +2020,19 @@ fn q(x: f32) -> f32 {
     pass.draw(3);
     pass.end();
   }
-  let pixelsLast = -1e9, pixelsTimer = null, latest = null, shownInto = null;
+  let pixelsLast = -1e9, pixelsTimer = null, latest = null, shownInto = null, pixelsLostLogged = false;
   const rate = new FrameRate();
   function readPixels() {
     pixelsTimer = null; pixelsLast = performance.now();
-    const t = latest; if (!t || !onPixels) return;
+    const t = latest; if (!t || !onPixels || t.w <= 0 || t.h <= 0 || !t.gpu) return;
+    if (deviceLost || gpuUnavailable || recoveryPromise) {
+      if (!pixelsLostLogged) {
+        pixelsLostLogged = true;
+        const why = deviceLost ? `${deviceLost.reason}${deviceLost.message ? ': ' + deviceLost.message : ''}` : 'unavailable';
+        log(`[gpu] scanout readback stopped: device lost (${why})`);
+      }
+      return;
+    }
     const row = align(t.w * 4, 256);
     const sb = device.createBuffer({ size: row * t.h, usage: GU.COPY_DST | GU.MAP_READ });
     const e = device.createCommandEncoder();
@@ -1862,15 +2045,31 @@ fn q(x: f32) -> f32 {
     queue.submit([e.finish()]);
     inflight++;
     chain = chain.then(async () => {
-      await sb.mapAsync(MM.READ);
-      tmp?.destroy();
-      const src = new Uint8Array(sb.getMappedRange()), out = new Uint8Array(t.w * 4 * t.h);
-      for (let r = 0; r < t.h; r++) out.set(src.subarray(r * row, r * row + t.w * 4), r * t.w * 4);
-      sb.unmap(); sb.destroy();
-      onPixels(out, t.w, t.h);
-    }).catch((err) => log(`[gpu] scanout readback: ${err.message}`)).finally(() => inflight--);
+      try {
+        await sb.mapAsync(MM.READ);
+        const src = new Uint8Array(sb.getMappedRange()), out = new Uint8Array(t.w * 4 * t.h);
+        for (let r = 0; r < t.h; r++) out.set(src.subarray(r * row, r * row + t.w * 4), r * t.w * 4);
+        onPixels(out, t.w, t.h);
+      } finally {
+        tmp?.destroy();
+        try { if (sb.mapState === 'mapped') sb.unmap(); } catch {}
+        sb.destroy();
+      }
+    }).catch((err) => {
+      stats.readbackFailures++;
+      if (err?.name === 'AbortError') stats.abortErrors++;
+      if (gpuUnavailable || deviceLost) {
+        if (!pixelsLostLogged) {
+          pixelsLostLogged = true;
+          log(`[gpu] scanout readback stopped: ${formatErr(err)}`);
+        }
+      } else {
+        log(`[gpu] scanout readback: ${formatErr(err)}`);
+      }
+    }).finally(() => inflight--);
   }
   function present(h, w, hh, bpr, fmt) {
+    if (gpuUnavailable || deviceLost || recoveryPromise) return false;
     const t = scanoutTexture(h, w, hh, fmt);
     if (trace && !t) {
       const m = [];
@@ -1881,6 +2080,7 @@ fn q(x: f32) -> f32 {
     const t0 = performance.now();
     if (!t.scanout) { t.scanout = true; log(`[gpu] display: scanout from the GPU (texture ${w}x${hh} ${t.format})`); }
     const show = () => {
+      if (gpuUnavailable || deviceLost || recoveryPromise) return;
       if (t.memNewer) {   // the CPU drew into it after the GPU
         syncFromMemory(t);
         if (detect) {   // env XNU_GPU_DETECT=1: a CPU still writing the surface while it is shown (memory read again after the upload's copy)
@@ -1913,14 +2113,120 @@ fn q(x: f32) -> f32 {
     return true;
   }
 
+  function recoverDevice(why = 'manual') {
+    if (recoveryPromise) return recoveryPromise;
+    if (gpuUnavailable) return Promise.resolve(false);
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    const attempt = ++recoverTries;
+    if (attempt > RECOVERY_TOTAL) {
+      gpuUnavailable = true;
+      stats.gpuUnavailable = true;
+      if (pixelsTimer) { clearTimeout(pixelsTimer); pixelsTimer = null; }
+      log(`[gpu] WebGPU device recovery exhausted (${RECOVERY_TOTAL} attempts): falling back to non-GPU display path (snapshots still work: they take the last frame read back)`);
+      return Promise.resolve(false);
+    }
+    recoveryPromise = (async () => {
+      try {
+        const fresh = attempt > MAX_RECOVERY;
+        log(`[gpu] WebGPU device recovery attempt ${attempt}/${RECOVERY_TOTAL} (${fresh ? `fresh device ${attempt - MAX_RECOVERY}/${MAX_FRESH}, ` : ''}${why})...`);
+        if (fresh && FRESH_DELAY_MS) await new Promise((r) => setTimeout(r, FRESH_DELAY_MS));
+        const nextAdapter = (await gpu.requestAdapter({ powerPreference: 'high-performance' })) || (await gpu.requestAdapter());
+        if (!nextAdapter) throw new Error('no WebGPU adapter on recovery');
+        const nextFeatures = want.filter((f) => nextAdapter.features.has(f) && !without.has(f) && (f !== 'subgroups' || simd));
+        const nextLimits = {};
+        for (const k in nextAdapter.limits) if (typeof nextAdapter.limits[k] === 'number') nextLimits[k] = nextAdapter.limits[k];
+        const nextDevice = await nextAdapter.requestDevice({ requiredFeatures: nextFeatures, requiredLimits: nextLimits });
+        adapter = nextAdapter;
+        deviceEpoch++;
+        device = nextDevice;
+        queue = nextDevice.queue;
+        features = new Set(nextDevice.features);
+        stateContext.device = nextDevice;
+        attachDeviceHandlers(nextDevice);
+        if (ctx && canvas) {
+          ctx.configure({ device: nextDevice, format: 'bgra8unorm', usage: TU.RENDER_ATTACHMENT | TU.COPY_DST, alphaMode: 'opaque' });
+        }
+        dummies.clear();
+        for (const c of transientPool) { try { c.gpu?.destroy?.(); } catch {} }
+        transientPool.length = 0;
+        filterPipes.clear();
+        mipPipes.clear();
+        compiled.clear();
+        pipelines.clear();
+        noFragment = null;
+        halfPipe = null;
+        samplerCache.clear();
+        let rebuiltBufs = 0, rebuiltTex = 0, clearedPipes = 0, clearedSamplers = 0, markedBacked = 0;
+        const seen = new Set();
+        const resetObj = (o) => {
+          if (!o || seen.has(o)) return;
+          seen.add(o);
+          if (o.kind === 'sampler') {
+            o.plain = null; o.comparing = null; clearedSamplers++;
+          } else if (o.kind === 'render' || o.kind === 'compute' || o.variants instanceof Map) {
+            o.variants = new Map(); clearedPipes++;
+          } else if (o.kind === 'buffer' && !o.refused && o.size4) {
+            o.gpu = nextDevice.createBuffer({ size: o.size4, usage: GU.STORAGE | GU.UNIFORM | GU.VERTEX | GU.INDEX | GU.COPY_SRC | GU.COPY_DST | GU.INDIRECT });
+            o.shadow = null;
+            rebuiltBufs++;
+          } else if (o.kind === 'texture' && !o.refused && o.gpuSize && o.gpuUsage) {
+            dropShadow(o);
+            o.filt = null;
+            o.ver = 0;
+            o.gpu = nextDevice.createTexture({
+              size: o.gpuSize,
+              format: o.format,
+              mipLevelCount: o.mips,
+              sampleCount: o.samples,
+              dimension: o.type === 7 ? '3d' : '2d',
+              usage: o.gpuUsage,
+              viewFormats: o.viewFormats?.length ? o.viewFormats : undefined,
+            });
+            if (o.backing || o.mirror) { o.memNewer = true; o.gpuNewer = false; markedBacked++; }
+            if (o.castOf) { o.castOf.seen = -1; o.castOf.dirty = false; }
+            rebuiltTex++;
+          }
+        };
+        for (const st of arenas.values()) {
+          for (const o of st.objects.values()) resetObj(o);
+        }
+        deviceLost = null;
+        pixelsLostLogged = false;
+        surfaceLostLogged = false;
+        stats.deviceLost = false;
+        stats.deviceRecoveries++;
+        recoveredAt = performance.now();
+        log(`[gpu] WebGPU device recovered (attempt ${attempt}): rebuilt ${rebuiltBufs} buffers, ${rebuiltTex} textures (${markedBacked} backed for re-upload), cleared ${clearedPipes} pipelines, ${clearedSamplers} samplers`);
+        return true;
+      } catch (e) {
+        stats.deviceRecoveryFailures++;
+        if (recoverTries >= RECOVERY_TOTAL) {
+          gpuUnavailable = true;
+          stats.gpuUnavailable = true;
+          if (pixelsTimer) { clearTimeout(pixelsTimer); pixelsTimer = null; }
+        } else {   // no device came, and no loss event will come for one that never existed: ask again
+          retryTimer = setTimeout(() => { retryTimer = null; if (deviceLost && !gpuUnavailable) void recoverDevice('retry after failed attempt'); }, Math.max(FRESH_DELAY_MS, 250));
+          retryTimer.unref?.();
+        }
+        log(`[gpu] WebGPU device recovery attempt ${attempt} failed: ${formatErr(e)}${gpuUnavailable ? ' (falling back to non-GPU display path)' : ''}`);
+        return false;
+      } finally {
+        recoveryPromise = null;
+      }
+    })();
+    return recoveryPromise;
+  }
+
   const warmed = warm();
   // a saved machine's host GPU (gpustate.mjs): everything the guest can name, in bytes; nothing may be under way (idle())
-  const stateContext = { arenas, ranges, libraries, ended, device, facts, formatOf, formats: () => new Map([...formatMap].map(([v, f]) => [f, v])), busy: () => inflight > 0 || asides.size > 0,
+  const stateContext = { arenas, ranges, libraries, ended, device, facts, lost: () => (gpuUnavailable || deviceLost ? (deviceLost ? `${deviceLost.reason}${deviceLost.message ? ': ' + deviceLost.message : ''}` : 'unavailable') : null), formatOf, formats: () => new Map([...formatMap].map(([v, f]) => [f, v])), busy: () => inflight > 0 || asides.size > 0,
     get mirrorSeq() { return mirrorSeq; }, set mirrorSeq(v) { mirrorSeq = v; }, get latest() { return latest; }, set latest(v) { latest = v; } };
   return {
     census: () => gpuCensus(stateContext),
     save: () => saveGpu(stateContext),
     load: (saved) => loadGpu(stateContext, saved),
+    recover: recoverDevice,
+    get epoch() { return deviceEpoch; },
     // the frame on the display once more (a resumed machine's, before it draws another)
     showAgain() { const t = latest, m = t?.mirror ?? t?.backing; return !!m && present(m.h, t.w, t.h, m.bpr, t.format === 'rgba16float' ? 0x52476841 : 0x42475241); },
     present,
@@ -1942,8 +2248,18 @@ fn q(x: f32) -> f32 {
       if (!a) { try { memoryRange(Number(h), Number(len), Number(seq)); } catch (e) { ranges.delete(Number(h)); log(`[gpu] memory range: ${e.stack ?? e}`); } return; }   // (the kernel's call: never thrown through)
       if (!arenas.has(a)) arenas.set(a, newArena(a));
       const st = arenas.get(a);
+      if (gpuUnavailable || (deviceLost && !recoveryPromise)) {
+        if (owned(st, a, 512) && dv().getUint32(a, true) === MAGIC) dv().setBigUint64(a + 16, BigInt(seq), true);
+        return;
+      }
       const run = () => runBatch(st, Number(h), Number(len), a, BigInt(seq));
       if (st.aside || st.later.length) { st.later.push(run); return; }
+      if (recoveryPromise) {
+        inflight++;
+        const wait = recoveryPromise;
+        chain = chain.then(() => wait).then(() => (gpuUnavailable ? (owned(st, a, 512) && dv().getUint32(a, true) === MAGIC && dv().setBigUint64(a + 16, BigInt(seq), true), null) : run())).catch(failed).finally(() => inflight--);
+        return;
+      }
       if (!inflight) {   // in order: run it now unless an earlier batch still waits on its readback
         let r = null;
         try { r = run(); } catch (e) { failed(e); }
@@ -1955,11 +2271,11 @@ fn q(x: f32) -> f32 {
       inflight++;
       chain = chain.then(run).catch(failed).finally(() => inflight--);
     },
-    idle: async () => { for (;;) { await chain; if (!asides.size) return; await Promise.all(asides); } },
+    idle: async () => { for (;;) { await chain; if (recoveryPromise) { await recoveryPromise; continue; } if (!asides.size) return; await Promise.all(asides); } },
     // work that needs the event loop (a readback's mapAsync): the kernel's loop should yield soon
-    busy: () => inflight > 0 || asides.size > 0,
+    busy: () => inflight > 0 || asides.size > 0 || !!recoveryPromise,
     stats,
-    device,
+    get device() { return device; },
     // the WebGPU instance must outlive its devices (Dawn's Node binding: its event processing uses it; a collected
     // instance crashed the process in InstanceBase::ProcessEvents)
     instance: gpu,
